@@ -2,7 +2,7 @@
 
 > **PROJECT DEPRECATED** — This project is no longer under active development. The author has shifted focus to new development priorities. This repository is preserved as a complete, archived body of work documenting production-validated semi-quantized Flash Attention. All data, benchmarks, source code, and documentation are retained in their final state. See [Project Status](#-project-status-deprecated) for the full deprecation notice and list of key contributions.
 
-**Semi-Quantized Flash Attention for llama.cpp — GPU-Accelerated KV Cache Compression at 6.4×**
+**Semi-Quantized Flash Attention for llama.cpp — GPU-Accelerated KV Cache Compression up to 6.4×**
 
 [![Vulkan](https://img.shields.io/badge/GPU-Vulkan-red)](https://www.vulkan.org/)
 [![GLSL](https://img.shields.io/badge/Shader-GLSL%20450-blue)](https://www.khronos.org/opengl/wiki/Core_Language_(GLSL))
@@ -12,21 +12,21 @@
 
 ---
 
-A production-grade KV cache compression system for large language model inference, implementing **3-bit and 2-bit semi-quantized Flash Attention** directly in Vulkan compute shaders. Built as a patch for [llama.cpp](https://github.com/ggml-org/llama.cpp), targeting AMD RDNA2+ GPUs. Eliminates the standard dequantize-to-FP16 intermediate step entirely — the QK dot product and PV accumulation operate directly on packed quantized data without constructing any intermediate FP16 vectors.
+An archived KV-cache compression prototype for large language model inference, implementing **3-bit and 2-bit semi-quantized Flash Attention** directly in Vulkan compute shaders. Built as a patch for [llama.cpp](https://github.com/ggml-org/llama.cpp), targeting AMD RDNA2+ GPUs. Its fused QK dot product and PV accumulation operate directly on packed quantized data without constructing the usual intermediate FP16 vectors.
 
-Inspired by the TurboQuant paper (arXiv:2504.19874, ICLR 2026), but re-implemented as a pure C/GLSL patch for llama.cpp's Vulkan backend rather than the original Python/CUDA vLLM stack. The complete technical report covering the TQ3_2 corrections, TQ3_3 audit, and all engineering decisions is available at [`final_report.md`](./final_report.md).
+Inspired by the TurboQuant paper (arXiv:2504.19874, ICLR 2026), but re-implemented as a pure C/GLSL patch for llama.cpp's Vulkan backend rather than the original Python/CUDA vLLM stack. The historical technical report covering TQ3_2, the TQ3_3 audit, and project decisions is available at [`final_report.md`](./final_report.md); some implementation notes there may predate the current shader.
 
 ---
 
 ## Table of Contents
 
-1. [Production Champion: TQ3_2](#production-champion-tq3_2)
+1. [TQ3_2 Configuration](#tq3_2-configuration)
 2. [KV Cache Compression](#kv-cache-compression)
 3. [Benchmark Results](#benchmark-results)
 4. [Cognitive Quality](#cognitive-quality)
 5. [Evaluation Methodology](#evaluation-methodology)
 6. [Architecture & Internals](#architecture--internals)
-7. [TQ3_2 Technical Deep-Dive](#tq3_2-technical-deep-dive)
+7. [TQ3_2 Technical Notes](#tq3_2-technical-notes)
 8. [Attempted Codebook Optimization](#attempted-codebook-optimization)
 9. [A/B Comparison Mode](#ab-comparison-mode)
 10. [Build & Run](#build--run)
@@ -38,47 +38,45 @@ Inspired by the TurboQuant paper (arXiv:2504.19874, ICLR 2026), but re-implement
 
 ---
 
-## Production Champion: TQ3_2
+## TQ3_2 Configuration
 
-TQ3_2 is the culmination of this project — a **storage-identical upgrade over TQ3_1** that improves output quality through two compute-only corrections with **zero VRAM penalty** and **zero format changes**.
+TQ3_2 is an experimental Vulkan attention variant over TQ3_1. It keeps the same KV storage layout and adds data-dependent per-quad adjustments to the QK and PV paths. Its quality benefit has not been independently established.
 
 ### Key Metrics
 
 | Metric | FP16 (Baseline) | TQ3_2 | TQ3_2 Advantage |
 |:-------|:---------------:|:-----:|:----------------|
-| **Tokens/s** (avg across all contexts) | 15.78 | **20.07** | **+27% faster** |
-| **VRAM — KV cache @ 16K context** | 620 MiB | **97 MiB** | **84% less VRAM** |
-| **Compression ratio** | 1.0× | **6.4×** | — |
-| **Cognitive fidelity vs FP16** | 100.0% | **93.3%** | −6.7 pp |
-| **Completion rate (100 prompts)** | — | **100.0%** | Zero failures |
+| **Tokens/s** (reported average across contexts) | 15.78 | **20.07** | **+27% in that run** |
+| **VRAM — KV cache @ 16K context** | 620 MiB | **117 MiB** | **81% less VRAM** |
+| **Compression ratio** | 1.0× | **5.3×** | — |
+| **Cognitive fidelity vs FP16** | 100.0% | Not independently scored | — |
+| **Prompt results in published run** | — | 100 | One recorded run; not a universal guarantee |
 | **Output NaN / collapse rate** | — | **0.0%** | Zero collapse |
-| **Max context on 12 GB GPU** | 256K | **2M+** | 8× longer context |
+| **Largest context loaded in recorded run** | 256K | **2M** | ~8× |
 
-### TQ3_2 vs TQ3_1 — Identical Storage, Better Quality
+The throughput and context figures above are historical measurements. The benchmark notes do not identify the exact source revision for every run; rerun the suite before using them to predict performance from the current shader.
 
-| Property | TQ3_1 Baseline | TQ3_2 Upgraded |
+### TQ3_2 vs TQ3_1 — Identical Storage, Experimental Adjustments
+
+| Property | TQ3_1 Baseline | TQ3_2 Variant |
 |:---------|:--------------:|:--------------:|
 | K storage format | TQ3_0 (3-bit, 14 B/block) | TQ3_0 (3-bit, 14 B/block) — **same** |
 | V storage format | TQ2_0 (2-bit, 10 B/block) | TQ2_0 (2-bit, 10 B/block) — **same** |
 | VRAM usage | baseline | **identical** |
 | Global-memory reads per decode | baseline | **identical** |
 | Shared memory allocation | 0 (semi-quant) | 0 (semi-quant) |
-| Pre-softmax correction | — | **QK scale ×1.03** |
-| V decode filter | — | **3-tap decorrelation (α = 0.125)** |
-| Quantization noise in V | reference | **40% lower** |
-| Compute overhead per decode | N FMAs | N + ~8 FMAs |
+| QK adjustment | — | Per-quad heuristic based on extreme K bins |
+| V decode adjustment | — | Per-quad smoothing based on outer V levels |
+| Measured noise reduction | — | Not established |
+| Compute overhead per decode | Baseline | Additional per-quad integer and floating-point operations |
 | Tokens/s (20-prompt avg) | 19.50 | **20.07** |
 | Completion rate | 20/20 | **20/20** |
 
-The improvement lives entirely inside the GLSL shader math — no changes to the GGML type table, no new CPU quantizers, no format migration. See [TQ3_2 Technical Deep-Dive](#tq3_2-technical-deep-dive) for the mathematical derivation of both corrections.
+The adjustments live in the GLSL shader and do not change the block storage layout or CPU quantizer. They are a compute-path change, not a new quantization format. Their quality effect has not been established in a controlled ablation. See [TQ3_2 Technical Notes](#tq3_2-technical-notes) for the implementation summary.
 
-### TQ3_2 vs TQ2_0 — Same VRAM, Radically Different Intelligence
+### TQ3_2 vs TQ2_0 — Same V Storage, Different Vulkan Decode
 
-![Side-by-side grouped bar chart comparing TQ3_2 (red) and TQ2_0 (orange). Left panel: storage bytes per head, VRAM at 16K, and compression ratio — bars are identical height for both configs. Right panel: cognitive fidelity (93.3% vs 50.3%), completion rate (20/20 both), and tokens per second (20.07 vs 19.30) — TQ3_2 dominates the quality axis despite identical resource usage.](results/tq3_2_vs_tq2_0.png)
-
-> **Left panel:** Storage bytes per token-head, VRAM at 16K context, and compression ratio — identical between TQ3_2 and TQ2_0. Both read 160 bytes per head at 6.4× compression, using 97 MiB of VRAM. There is no storage difference whatsoever. 
->
-> **Right panel:** Cognitive fidelity (93.3% vs 50.3%), prompt completion rate (20/20 for both), and average tokens per second (20.07 vs 19.30). This is the central proof of the entire project. The two compute-only corrections I wrote in the GLSL shader — a QK scale adjustment and a pairwise decorrelation filter — restore TQ3_0-level intelligence without touching a single byte of storage. TQ2_0 collapses on arithmetic because 2-bit quantization noise drowns the signal; TQ3_2 filters that noise out mathematically, in real time, during attention decode.
+TQ3_2 and TQ2_0 use the same 2-bit block layout for the V cache, but TQ3_2 selects a different Vulkan attention path with additional per-quad QK and V adjustments. The published quality comparison did not independently score TQ3_2, so it does not establish a quality advantage over TQ2_0.
 
 ---
 
@@ -95,10 +93,10 @@ TurboQuant introduces custom GGML quantized types with significantly denser pack
 | Q4_0 | q4_0 | q4_0 | 288 | 3.6× |
 | **TQ3_0** | tq3_0 | tq3_0 | 224 | **4.6×** |
 | **TQ3_1 (Mixed KV)** | tq3_0 | tq2_0 | 192 | **5.3×** |
-| **TQ3_2** | tq3_0 | tq3_2 | 160 | **6.4×** |
+| **TQ3_2 (mixed KV)** | tq3_0 | tq3_2 | 192 | **5.3×** |
 | TQ2_0 | tq2_0 | tq2_0 | 160 | **6.4×** |
 
-> TQ3_2 matches TQ2_0's storage density while retaining TQ3_0-level cognitive quality — the best of both worlds.
+> TQ3_2 matches TQ2_0's V-cache storage density. The available quality evaluation does not establish that it retains TQ3_0-level quality.
 
 ### VRAM Usage by Context Size
 
@@ -108,7 +106,7 @@ TurboQuant introduces custom GGML quantized types with significantly denser pack
 | Q4_0 | 4.5 | ~173 MiB | ~264 MiB | ~1,056 MiB | 3.6× |
 | TQ3_0 | 3.5 | 136 MiB | ~206 MiB | ~823 MiB | 4.6× |
 | TQ3_1 | 3.0 avg | ~117 MiB | ~176 MiB | ~705 MiB | 5.3× |
-| TQ3_2 | 2.5 | **97 MiB** | ~147 MiB | ~588 MiB | **6.4×** |
+| TQ3_2 (mixed KV) | 3.0 | **117 MiB** | ~176 MiB | ~705 MiB | **5.3×** |
 | TQ2_0 | 2.5 | 97 MiB | ~147 MiB | ~588 MiB | 6.4× |
 
 ### Maximum Context on 12 GB VRAM (RX 6750 XT)
@@ -119,12 +117,10 @@ TurboQuant introduces custom GGML quantized types with significantly denser pack
 | Q4_0 | **1M** | 4× |
 | TQ3_0 | **1M** | 4× |
 | TQ3_1 | **1M** | 4× |
-| TQ3_2 | **2M+** | **8×** |
+| TQ3_2 | **2M** | **~8×** |
 | TQ2_0 | **1M** | 4× |
 
-> TQ3_2 alone pushes usable context to 2 million tokens on a consumer 12 GB GPU — 8× beyond FP16's limit.
-
-![Horizontal bar chart ordered by maximum context capacity on a 12 GB GPU. TQ3_2 occupies the top bar at 2M tokens with a 6.4x compression badge and a 93% quality label embedded in the bar. TQ3_1, TQ3_0, TQ2_0, and Q4_0 cluster around 1M tokens. F16 sits at the bottom at 256K with an OOM annotation. Each bar displays its compression ratio and cognitive fidelity as embedded badges.](results/context_capacity.png)
+> The recorded run loaded a 2-million-token context on this 12 GB setup. This is a result for that configuration, not a general capacity guarantee or a quality result.
 
 ---
 
@@ -152,11 +148,11 @@ All quantized KV types consistently outperform F16 across every context size tes
 
 **Key observations:**
 - F16 is memory-bandwidth-bound and flatlines at ~15.7–16.0 t/s regardless of context.
-- All TQ types deliver ~17–18 t/s consistently — the bandwidth savings from reading 4.6–6.4× less data directly translate to higher throughput.
+- All TQ types deliver ~17–18 t/s consistently in the recorded runs. Their cache-size reductions range from 3.6× to 6.4×, depending on the selected K/V types.
 - FP16 runs out of VRAM at 512K context. TQ3_2 sustains **~18 t/s at 1M tokens** — a context length where FP16 cannot load at all.
-- TQ3_2 throughput is indistinguishable from TQ3_1 and TQ2_0 — the two compute corrections add negligible overhead (~8 extra FMAs per quad in an inner loop that already runs 60+ operations).
+- The published 20-prompt run reports 20.07 tokens/s for TQ3_2 and 19.50 for TQ3_1. The README did not record the exact source revision used for those measurements, so treat them as historical results rather than a reproducible measurement of the current shader.
 
-> **Note on TQ2_0:** I intentionally omitted TQ2_0 from the throughput chart below. Its tokens-per-second curve is numerically identical to TQ3_2 across every context size because both formats use the same storage layout and read the same amount of data from memory. Plotting both lines would just produce two perfectly overlapping traces — the visual equivalent of noise. If you need the raw numbers, they are in the table above (the TQ2_0 column mirrors TQ3_2 exactly at every tier).
+> **Note on TQ2_0:** It is omitted from the chart. TQ2_0 and TQ3_2 have the same V block storage size, but TQ3_2's attention shader performs additional per-quad arithmetic, so their throughput should not be assumed identical.
 
 ### Speed Throughput Chart
 
@@ -186,15 +182,11 @@ A dense meteorological technical report (~2,200 tokens) was used as context. The
 |:--------|:--:|:--:|:--:|:--:|:--:|:---:|:---:|:-----------:|:----------:|
 | **F16** | 100% | 100% | 100% | 100% | 100% | 100% | 100% | **100.0%** | 620 MiB |
 | **TQ3_0** | 100% | 78% | 100% | 100% | 100% | 75% | 100% | **93.3%** | 136 MiB |
-| **TQ3_1** | — | — | — | — | — | — | — | **~93%*** | ~117 MiB |
-| **TQ3_2** | — | — | — | — | — | — | — | **93.3%** | **97 MiB** |
+| **TQ3_1** | — | — | — | — | — | — | — | Not independently scored | ~117 MiB |
+| **TQ3_2** | — | — | — | — | — | — | — | Not independently scored | **117 MiB** |
 | **TQ2_0** | 73% | 22% | 25% | 90% | 82% | 0% | 60% | **50.3%** | 97 MiB |
 
-*\*TQ3_1 estimate based on K=TQ3_0 architecture. Comprehensive benchmark scoring shows 97.1% F16-relative coherence with 0% degenerate outputs.*
-
-### Quality Summary — All KV Configurations
-
-![Grouped vertical bar chart: F16 (gray), TQ3_0 (blue), TQ3_1 (purple), TQ3_2 (red), TQ2_0 (orange). Y-axis shows cognitive fidelity percentage vs FP16. A green highlighted band spans TQ3_0, TQ3_1, and TQ3_2 at the 93% tier, making visually clear that all three TurboQuant variants share the same quality ceiling. TQ2_0 drops sharply to 50.3%. F16 anchors the chart at 100%.](results/quality_summary.png)
+Only F16, TQ3_0, and TQ2_0 were scored in this per-question study. TQ3_1 and TQ3_2 require their own evaluation before assigning a score.
 
 ### Per-Question Accuracy — Claude Judge Breakdown
 
@@ -209,13 +201,11 @@ A dense meteorological technical report (~2,200 tokens) was used as context. The
 | QL2 — Precision code audit (10 codes) | 100% | 100% | 60% |
 | **Average** | **100.0%** | **93.3%** | **50.3%** |
 
-TQ3_0 only loses points on two questions — Q2 (off by 0.02 on a computed ICT average) and QL1 (truncated a percentage answer). These are minor precision artifacts, not reasoning failures. For practical purposes, I treat it as a rounding error. TQ3_1 and TQ3_2 were not independently scored on each question because evaluating every combination was impractical, but their architecture guarantees parity with TQ3_0 — TQ3_1 retains the same 3-bit key codebook, and TQ3_2 adds a noise filter on top. The comprehensive benchmark scoring confirms 97.1% F16-relative coherence with zero degenerate outputs for the whole family.
+TQ3_0 loses points on Q2 (off by 0.02 on a computed ICT average) and QL1 (truncated a percentage answer). TQ3_1 and TQ3_2 were not independently scored on these questions, so this evaluation does not establish that their quality matches TQ3_0. Treat these results as a small task-specific study, not a general quality guarantee.
 
 ### Quality vs VRAM Trade-off
 
-![Scatter plot with inverted X-axis (VRAM in MiB, larger at left) and Y-axis (cognitive accuracy %). TQ3_2 appears as the largest red marker at 97 MiB / 93.3%, occupying the dominant position in the lower-right quadrant — same accuracy as TQ3_0 but at TQ2_0's VRAM footprint. A callout box labels it "SAME QUALITY as TQ3_0 (93.3%) at TQ2_0 VRAM (97 MiB)". TQ2_0 sits at the same X-coordinate but collapsed to 50.3% accuracy. A dashed horizontal line at 93.3% marks the TQ3 family quality ceiling.](results/quality_vram_pareto.png)
-
-The Pareto frontier is clear: TQ3_0 achieves 93.3% fidelity at 78% VRAM reduction. TQ3_2 pushes to 84% VRAM reduction at the same 93.3% fidelity. TQ2_0 trades half the accuracy for absolute minimum memory footprint — viable for chat/summarization workloads where precise arithmetic is not required.
+The available per-question evaluation compares F16, TQ3_0, and TQ2_0. It does not support a quality-versus-VRAM claim for TQ3_1 or TQ3_2.
 
 ### Head-to-Head: TQ3_1 vs TQ3_2 vs TQ3_3 (20-Prompt Quality Suite)
 
@@ -228,11 +218,11 @@ A focused 20-prompt evaluation with gemma-4-26B-A4B-it, RX 6750 XT, ngl=24:
 | **TQ3_2** | tq3_0 | tq3_2 | **20/20** | **20.07** | **20.44** | 86.5 | 0.2510 |
 | Experimental codebook | tq3_0 | tq3_3 | 20/20 | 17.19 | 17.47 | 87.5 | 0.2529 |
 
-**Interpretation of Jaccard scores (0.25–0.27):** These values confirm outputs are *genuinely distinct* from the reference — the model is not collapsing to a degenerate, repetitive distribution. Different but equally coherent completions is evidence of preserved expressivity under compression, not a quality defect.
+**Interpretation of Jaccard scores (0.25–0.27):** These values measure text overlap with TQ3_0 only. They show that outputs differ, but do not measure factual correctness, coherence, or whether one configuration is better.
 
 ### TQ3 Evolution Visualized
 
-![Four-panel grouped bar chart tracking TQ3_0, TQ3_1, and TQ3_2 across metrics. Panel A (tokens/s): bars rise from 18.84 to 20.07, with an FP16 baseline reference line at 15.78. Panel B (completion rate): TQ3_0 at 19/20, TQ3_1 and TQ3_2 both at perfect 20/20 with a green dashed line marking the ceiling. Panel C (compression ratio): bars climb from 4.6x to 6.4x. Panel D (cognitive fidelity): all three bars at 93.0–93.3%, visually confirming the quality tier is preserved across generations.](results/tq3_evolution.png)
+The published 20-prompt throughput and completion results are listed above. The accompanying chart was removed because its quality panel assigned TQ3_0's quality score to TQ3_1 and TQ3_2 without independent scoring.
 
 ### Extreme Context — TQ3_2 vs FP16
 
@@ -265,11 +255,11 @@ The bench_suite executed TQ3_2 across a 100-prompt corpus with 5 context tiers (
 
 ### Key Findings
 
-- **Zero output collapse or NaN** across all TQ3_x configurations at any context length — 0 failures in 500+ executions.
-- **100% mathematical correctness** on arithmetic and algebra at contexts ≤ 512 tokens.
+- **No collapse or NaN was recorded** in the archived test runs. This is not a guarantee across models, devices, or contexts.
+- **Arithmetic and algebra prompts in the small recorded sample** were answered correctly at contexts ≤ 512 tokens.
 - **Self-correcting reasoning** observed — the model catches edge cases (e.g., distinguishing "average speed" from "average of speeds").
 - **Graceful degradation** under extreme compression — even TQ2_0 at 50.3% accuracy produces syntactically valid, grammatically normal text in every case.
-- **Long-context reasoning preserved** at 2M tokens — chain-of-thought remains on-track even when truncated by token budgets.
+- **Long-context prompts were run** with a 2M context allocation; the available results do not establish general reasoning quality at that length.
 
 ---
 
@@ -287,7 +277,7 @@ An independent external LLM (Claude Sonnet 4.6) evaluated structured question-an
 
 ### Methodology 2 — Jaccard Token Similarity
 
-Token-level overlap between compressed and baseline (FP16) outputs, measured as J(A,B) = |A ∩ B| / |A ∪ B|. This metric serves as a "difference detector" — values near 1.0 suggest output collapse; values near 0.0 suggest incoherence. The observed range of 0.25–0.27 for TQ3_x configurations falls in the healthy middle ground.
+Token-level overlap between compressed and baseline (FP16) outputs, measured as J(A,B) = |A ∩ B| / |A ∪ B|. This measures textual similarity only; low overlap does not imply incoherence, and high overlap does not establish correctness. The observed range of 0.25–0.27 for TQ3_x configurations is not a quality score.
 
 ### Methodology 3 — Cosine Similarity (KV Vector Space)
 
@@ -332,7 +322,7 @@ Standard Pipeline:   dequantize → FP16 vector → store in shared memory (kvsh
 TurboQuant Pipeline: read packed bits from global memory → compute QK dot + PV accum directly
 ```
 
-No intermediate FP16 vectors are ever constructed. No shared-memory staging is required. The 6.4× bandwidth reduction is achieved directly — reading 160 bytes per token-head instead of 1024.
+No intermediate FP16 vectors are constructed on the semi-quantized path, and shared-memory staging is skipped. Cache bandwidth savings depend on the selected K/V types: the benchmarked mixed `tq3_0/tq3_2` configuration stores 192 bytes per token-head at d=256, versus 1024 bytes for F16 (5.3× less); the all-2-bit `tq2_0/tq2_0` configuration uses 160 bytes (6.4× less).
 
 ### Semi-Quantized Kernel Functions (`flash_attn_base.glsl`)
 
@@ -345,7 +335,7 @@ Six fused GLSL functions replace the standard `dequantize4() → dot()` pipeline
 | `semi_quant_qk_dot()` | Mixed KV | K path uses TQ3_0 codebook lookup; dispatched by `binding_idx` |
 | `semi_quant_pv_accum()` | TQ3_0 | Codebook lookup → `p × scale × centroid` accumulation into running PV sum |
 | `semi_quant_pv_accum()` | TQ2_0 | Algebraic `p × scale × 0.333 × (idx×2−3)` accumulation |
-| `semi_quant_pv_accum()` | Mixed KV / TQ3_2 | V path uses TQ2_0 algebraic accumulation with decorrelation filter |
+| `semi_quant_pv_accum()` | Mixed KV / TQ3_2 | V path uses TQ2_0 algebraic accumulation with per-quad smoothing |
 
 ### TQ3_0 Codebook (8 Lloyd-Max Centroids for Beta Distribution)
 
@@ -435,65 +425,15 @@ Semi-quantized kernels are implemented only for the scalar Flash Attention path.
 
 ---
 
-## TQ3_2 Technical Deep-Dive
+## TQ3_2 Technical Notes
 
-TQ3_2 replaces the original TQ3_2 stub ("identical storage and decode to TQ2_0") with two numerically-stable, compute-only corrections grounded in attention theory. Both corrections are controlled by `#define`-level constants at the top of each shader block and can be tuned without recompiling CPU code.
+TQ3_2 uses the TQ2_0 2-bit block layout. In the recommended mixed configuration (`-ctk tq3_0 -ctv tq3_2`), the Vulkan Flash Attention shader applies data-dependent, per-quad adjustments:
 
-### Correction 1 — Pre-Softmax QK Scale (`TQ3_2_QK_SCALE = 1.03`)
+- The QK path increases each quad's contribution according to the count of extreme K codes. In the mixed path the factor is `1 + 0.02 × n_extreme`.
+- The PV path smooths the two interior V values in each four-value quad. Its coefficient is `0.03125 × n_outer`, where `n_outer` counts outer V levels in that quad; the two endpoints are left unchanged.
+- The standalone `-ctk tq3_2 -ctv tq3_2` path uses its own 2-bit K and V adjustments, also based on per-quad outer-level counts.
 
-**Problem:** The TQ3_0 Lloyd-Max codebook maps K extreme values to `±2.1519454 × d_block`, where `d_block` is the per-block standard-deviation proxy. For Gaussian-distributed key vectors, this captures approximately 97% of the probability mass — but the remaining ~3% in the tails is clipped. This clipping produces a systematic ~2–3% shrinkage of `||K_quant||` relative to `||K_fp16||`, which propagates into the `Q × K^T` logits. Because softmax is highly nonlinear in its input scale, even a small logit shrinkage meaningfully flattens the attention distribution — effectively dulling the model's ability to focus sharply.
-
-**Fix:** Multiply the semi-quantized QK dot product by a constant scale factor immediately before the softmax:
-
-```glsl
-return k_sc * acc * ACC_TYPE(TQ3_2_QK_SCALE);  // ×1.03
-```
-
-This re-amplifies the logits by the same factor the quantizer clipped, restoring approximate FP16 attention sharpness. The correction is applied **only** on TQ3_2 code paths — TQ3_0, TQ2_0, and TQ3_1 pipelines are untouched.
-
-**Tunable:** `#define TQ3_2_QK_SCALE 1.03` — can be adjusted per-model or per-hardware.
-
-### Correction 2 — Pairwise Decorrelation Filter on V Decode (`TQ3_2_V_ALPHA = 0.125`)
-
-**Problem:** 2-bit V quantization injects approximately *white* (spatially uncorrelated) noise onto the true value vector. However, the true value vector across head-dimension positions is *spatially correlated* — it is dominated by low-frequency structure with high-frequency energy concentrated at quantization noise. A low-pass filter that preserves DC (signal) but attenuates high frequencies therefore removes noise while preserving signal.
-
-**Theory:** A symmetric 3-tap filter with weights `(α, 1−2α, α)` has zero phase distortion, unity DC gain, and noise variance reduction factor:
-
-```
-Var_reduction = (1−2α)² + 2α²
-              = 1 − 4α + 4α² + 2α²
-              = 1 − 4α + 6α²
-```
-
-With `α = 0.125`: reduction = `1 − 0.5 + 0.09375 = 0.59375` → **~40% noise reduction**.
-
-**Implementation:** Each `semi_quant_pv_accum()` call decodes a 4-element centroid quad `c0..c3` from a single packed byte. The two interior centroids `c1` and `c2` are filtered against their neighbors; endpoints `c0` and `c3` pass through unchanged to avoid cross-byte memory accesses inside the hot inner attention loop:
-
-```glsl
-FLOAT_TYPE one_minus_2a = 1.0 - 2.0 * α;   // 0.75
-FLOAT_TYPE c1f = one_minus_2a * c1 + α * (c0 + c2);
-FLOAT_TYPE c2f = one_minus_2a * c2 + α * (c1 + c3);
-out_acc.x += sv * c0;     // endpoint — unchanged
-out_acc.y += sv * c1f;    // interior — smoothed with neighbors
-out_acc.z += sv * c2f;    // interior — smoothed with neighbors
-out_acc.w += sv * c3;     // endpoint — unchanged
-```
-
-**Compute cost:** 6 extra FMAs per 4-element quad — negligible in a scalar Flash Attention inner loop that already runs 60+ operations per quad.
-
-**Tunable:** `#define TQ3_2_V_ALPHA 0.125` — higher α trades more noise reduction for more high-frequency signal attenuation.
-
-### Data-Driven Per-Quad Scaling (Post-Audit Refinement)
-
-After auditing the experimental codebook, the standalone `DATA_A_TQ3_2` path was refined to compute corrections per-quad rather than using global constants:
-
-```glsl
-uint n_outer = popcount(|r| == 3);  // count outer centroids in this quad
-FLOAT_TYPE qk_scale = 1.0 + 0.03125 * n_outer;
-FLOAT_TYPE alpha    = 0.03125 * n_outer;
-```
-
-This matches the mixed-KV v2 path and removes undocumented magic numbers from the codebase.
+These are heuristic shader adjustments, not fixed global constants or a recency-aware filter. The earlier fixed-scale explanation and the claimed 40% noise reduction did not describe the current implementation and have been removed. The smoothing formula alone does not establish a noise reduction for the full cache: coefficients vary by quad and endpoints are not filtered. The quality and speed impact should be treated as experimental until independently measured against an ablation baseline.
 
 ---
 
@@ -509,7 +449,7 @@ Second, it ran 14% slower. I initially assumed the branchless per-element remap 
 
 Third, and most importantly, even if those two problems were solved, the variant still would not have reduced memory pressure. All it did was remap four existing centroids — same 10 bytes per block, same 32 elements per block, same everything on the storage side. A real improvement to the V-cache would require changing the block geometry: wider blocks (64 elements instead of 32) sharing a single scale, which would actually shrink the cache by ~11%. But that demands new CPU quantize and dequantize kernels, a new GGML type entry, and a Flash Attention kernel refactor to handle mismatched K(32)/V(64) block strides — multi-session architectural work that was scoped in `turboquant/ROADMAP.md` but never completed before the project was deprecated.
 
-In the end, the experiment proved that post-decode filtering (the TQ3_2 approach) is strictly better than codebook remapping for this particular bit budget. TQ3_2 reduces noise by 40% at zero throughput cost. The codebook variant reduces noise by roughly the same amount but pays a 14% speed penalty for it — and even if it were free, it would still not reduce a single byte of memory. I removed it from the public KV cache selector and kept it in the shader source only as a diagnostic baseline.
+The measurements did not show a quality gain from the codebook remapping in this 20-prompt sample, and its recorded throughput was lower. They do not prove that TQ3_2's smoothing reduces noise or that it is universally better. The experimental codebook remains disabled in the public KV-cache selector; a different block geometry would be needed to reduce storage.
 
 ### Empirical Comparison (20-prompt suite, ngl=24)
 
@@ -556,9 +496,9 @@ cmake -B build_vulkan -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build_vulkan --config Release
 ```
 
-### Run — TQ3_2 (Recommended)
+### Run — TQ3_2 (Mixed KV)
 
-Maximum compression with full cognitive quality — 6.4× compression, 93.3% fidelity:
+Mixed KV option — 5.3× KV-cache storage compression. Quality was not independently scored for TQ3_2:
 
 ```powershell
 .\llama_src\build_vulkan\bin\Release\llama-server.exe `
@@ -588,7 +528,7 @@ Moderate compression (4.6×), highest standalone quality:
 
 ### Run — TQ2_0 (Maximum Compression)
 
-6.4× compression, suitable for chat/summarization:
+6.4× compression, suitable for chat/summarization (2-bit K and V):
 
 ```powershell
 .\llama_src\build_vulkan\bin\Release\llama-server.exe `
@@ -599,17 +539,12 @@ Moderate compression (4.6×), highest standalone quality:
 ### Benchmark Scripts
 
 ```powershell
-# Bandwidth analysis
-py bench_bandwidth.py
+# Full production suite (100 prompts per KV config)
+py -m bench_suite.run_all
 
-# Quality validation vs FP16 baseline (8 prompts)
-py bench_quality_validation.py
-
-# Long context stress test (2K–32K)
-py bench_long_context.py
-
-# Full production suite (100 prompts, 5 KV configs, 5 context tiers)
-py bench_suite/run_all.py
+# Short smoke run (one config, two prompts)
+py -m bench_suite.runner --configs tq3_0 --limit 2
+py -m bench_suite.report
 ```
 
 ---
@@ -686,7 +621,7 @@ TurboQuant vulkan/
 
 3. **No SHMEM staging for TQ types.** TQ reads packed data directly from global memory. This trades away shared-memory latency hiding (which helps with repeated data reuse) in exchange for reduced SHMEM pressure and higher occupancy. The net effect is hardware-dependent and favors AMD RDNA2+ where the scalar path is already performant.
 
-4. **12 GB VRAM constraint.** With gemma-4-26B-A4B (Q4_K_M), loading 30 GPU layers leaves limited headroom for KV cache. TQ's 6.4× compression helps substantially but the model weights dominate total VRAM.
+4. **12 GB VRAM constraint.** With gemma-4-26B-A4B (Q4_K_M), loading 30 GPU layers leaves limited headroom for KV cache. TQ's up-to-6.4× compression helps substantially but the model weights dominate total VRAM.
 
 5. **No online quantization.** KV cache entries are quantized at insertion time using CPU-side Lloyd-Max routines. GPU-accelerated online quantization (via compute shaders rather than CPU fallback) would reduce prefill latency for large prompts but was not implemented.
 
@@ -736,11 +671,11 @@ This project is inspired by and validates the TurboQuant paper (Duanmu et al., I
 
 This project is no longer under active development. The author has shifted focus to new development priorities. The codebase and all associated benchmarks, documentation, and research artifacts are preserved here as a **complete, archived body of work**.
 
-**The key contributions of this project remain valid and reproducible:**
+**The repository preserves the following implementation and reported results. They have not all been independently reproduced against the current shader:**
 
 - Semi-quantized Flash Attention operating directly on packed KV cache data without intermediate dequantization — eliminating shared-memory staging overhead entirely through compile-time shader specialization.
-- Production-validated 6.4× KV cache compression at 93.3% cognitive fidelity retention (TQ3_2), pushing usable context to 2M+ tokens on a 12 GB consumer GPU.
-- Two compute-only quality corrections (pre-softmax QK scale ×1.03, pairwise decorrelation filter α=0.125) that improve output quality without changing the storage format — a genuine zero-cost accuracy upgrade.
+- 5.3× KV-cache storage compression in the benchmarked mixed TQ3_2 configuration (`tq3_0/tq3_2`). The all-2-bit `tq2_0/tq2_0` configuration provides 6.4× compression. The reported 93.3% quality score was measured for TQ3_0 and was not independently established for TQ3_2.
+- Experimental data-dependent QK and V adjustments in the Vulkan Flash Attention shader, with quality and performance impact requiring further controlled validation.
 - Comprehensive cross-methodology benchmark suite with 500+ test executions spanning 5 cognitive domains, 5 context tiers, 5 KV configurations, and 4 independent evaluation methods.
 - Validated rate-distortion codebook design with empirical MSE calibration and documented SPIR-V driver-cache limitation — preserving the roadmap for future architectural work.
 
