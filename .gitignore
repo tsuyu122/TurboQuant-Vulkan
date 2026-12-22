@@ -1,37 +1,8 @@
-# Python
 __pycache__/
-*.py[cod]
-*.egg-info/
-.venv/
-venv/
-
-# IDE
-.vscode/
-.idea/
-
-# OS
-Thumbs.db
-.DS_Store
-
-# Build artifacts
+*.pyc
+*.pyo
+.pytest_cache/
 build/
-build_vulkan/
-bin/
-obj/
-*.o
-*.obj
-*.exe
-*.dll
-*.so
-*.dylib
-
-# Models
-*.gguf
-models/
-
-# Logs
+dist/
 *.log
-
-# Environment
-.env
-.env.local
+*.err
