@@ -1,10 +1,10 @@
 # TurboQuant-Vulkan
 
-> **Archived / Deprecated** — This repository is preserved as a historical prototype and is no longer actively developed.
+> **Archived / Deprecated** — This repository is preserved as a historical prototype and is no longer actively developed. It is an experimental prototype, **not** production-validated software.
 
-An early attempt to port Google's **TurboQuant** KV-cache compression work ([arXiv:2504.19874](https://arxiv.org/abs/2504.19874), ICLR 2026) to **AMD GPUs via Vulkan/GLSL** in the first days after the paper's release, when there was not yet a good AMD-compatible alternative to the original CUDA/vLLM implementation.
+An early attempt to port Google's **TurboQuant** KV-cache compression work (**Zandieh et al.**, [arXiv:2504.19874](https://arxiv.org/abs/2504.19874), ICLR 2026) to **AMD GPUs via Vulkan/GLSL** in the first days after the paper's release, when there was not yet a good AMD-compatible alternative to CUDA/vLLM implementations.
 
-It was built as a patch on top of [`llama.cpp`](https://github.com/ggml-org/llama.cpp)'s Vulkan backend, targeting AMD RDNA2+ GPUs (tested on an **AMD Radeon RX 6750 XT 12 GB**). The fused QK dot product and PV accumulation operate directly on packed 3-bit and 2-bit quantized KV blocks without materializing intermediate FP16 vectors.
+It was built as a patch on top of [`llama.cpp`](https://github.com/ggml-org/llama.cpp)'s Vulkan backend (tested on an **AMD Radeon RX 6750 XT 12 GB**). The fused QK dot product and PV accumulation operate directly on packed 3-bit and 2-bit quantized KV blocks without materializing intermediate FP16 vectors.
 
 ---
 
@@ -30,7 +30,7 @@ Theoretical storage per token per head (`d = 256`, K + V combined), calculated d
 
 ## Recorded Benchmark (`raw.baseline.json`)
 
-All plots and numbers below are computed directly from [`bench_suite/results/raw.baseline.json`](bench_suite/results/raw.baseline.json) (regenerable with `python gen_charts.py`):
+All charts and summary rows below are computed directly from [`bench_suite/results/raw.baseline.json`](bench_suite/results/raw.baseline.json) (regenerable with `python gen_charts.py`):
 
 - **Model:** `google_gemma-4-26B-A4B-it-Q4_K_M.gguf`
 - **Hardware / backend:** AMD Radeon RX 6750 XT 12 GB, Vulkan, `ngl = 24`
@@ -44,7 +44,12 @@ All plots and numbers below are computed directly from [`bench_suite/results/raw
 | **TQ3_2** | `2,000,000` | 100 | 60 | 40 | 0 | 0 | `19.14` | `19.41` |
 | **TQ2_0** | `2,000,000` | 83 | 9 | 74 | 17 | 0 | `20.43` | `20.41` |
 
-*No automated LLM-as-judge quality score is claimed here; the table reports exact completion outcomes and measured generation speeds from the logged run.*
+### Key Caveats (Honest Reading of the Data)
+
+- **`F16` is faster where it fits:** on all three context tiers where `F16` ran (`128`: `23.11` vs `21.42–21.49 t/s`; `256`: `22.14` vs `20.16–20.34 t/s`; `512`: `21.33` vs `19.36–19.52 t/s`), `TQ3_*` is **7%–9% slower**, not faster. Earlier README claims of a "+27% speedup" mixed numbers from different test runs and have been removed.
+- **No validated quality score:** `TQ3_1` and `TQ3_2` were never independently scored for quality, and no perplexity or standard benchmark evaluation was run. The outcomes chart below shows completion behavior only.
+- **`2M` context means *loaded*, not *verified*:** reaching `loaded_ctx = 2,000,000` shows the server allocated the KV cache without OOM — not that retrieval/reasoning quality holds at 2M tokens.
+- **Separate newer run (`raw.json`):** [`bench_suite/results/raw.json`](bench_suite/results/raw.json) contains a later partial run of `tq3_2` only (`75` prompts, mean `13.81 tok/s`, median `12.66 tok/s`, `36` clean stops, `39` length limits). That slowdown vs `raw.baseline.json` (`19.14 tok/s`) is not explained by the stored metadata.
 
 ### Throughput by Context Tier
 
@@ -58,19 +63,19 @@ All plots and numbers below are computed directly from [`bench_suite/results/raw
 
 ![100-Prompt Benchmark Outcomes](results/completion_and_outcomes.png)
 
-`TQ2_0` loads 2M context and decodes slightly faster, but collapses on generation stability (only `9/100` clean stops, `74` length limits, `17` server errors). `TQ3_0`, `TQ3_1`, and `TQ3_2` complete all `100/100` prompts up to `2M` context at `~19.1–19.3 tok/s` mean (`~16.8–17.1 tok/s` at 2M).
+`TQ2_0` loads 2M context and decodes slightly faster than `TQ3_*`, but collapses on generation stability (only `9/100` clean stops, `74` length limits, `17` server errors). `TQ3_0`, `TQ3_1`, and `TQ3_2` complete all `100/100` prompts up to `2M` context at `~19.1–19.3 tok/s` mean (`~16.8–17.1 tok/s` at 2M).
 
 ---
 
 ## Repository Structure
 
-This repository was cleaned up to remove the vendored upstream `llama.cpp` source tree, duplicated sub-repositories, and local automation scratch files. Only the modified shaders/sources, patches, study scripts, and recorded benchmark data are kept:
+This repository was cleaned up to remove the vendored upstream `llama.cpp` source tree, duplicated sub-repositories, and local automation scratch files:
 
 ```text
 TurboQuant-Vulkan/
 ├── patch/
-│   ├── tq3_0.patch            # Unified patch against upstream llama.cpp
-│   └── src/                   # Only the 22 modified llama.cpp C/C++/GLSL files
+│   ├── src/                   # Only the 22 latest modified llama.cpp C/C++/GLSL files (incl. TQ3_2/TQ3_3)
+│   └── tq3_0.patch            # Earlier TQ3_0 unified patch (does NOT include TQ3_2/TQ3_3)
 ├── scripts/
 │   └── gen_codebook.py        # Lloyd-Max Gaussian codebook generator
 ├── turboquant/                # Experimental TQ3_3 reference math, tests & results JSON
@@ -89,10 +94,9 @@ pip install -r requirements.txt
 python gen_charts.py
 ```
 
-## Historical Notes
+## Credits & Licensing
 
-See [`final_report.md`](final_report.md) for the original engineering log covering the `TQ3_2` heuristic experiments and the `TQ3_3` codebook audit.
-
-## License
-
-AGPL-3.0. See [LICENSE](LICENSE).
+- **Paper:** Zandieh et al., *TurboQuant: Online Vector Quantization with Near-optimal Distortion Rate* ([arXiv:2504.19874](https://arxiv.org/abs/2504.19874), ICLR 2026).
+- **This repository's patches, shaders, scripts, and benchmarks:** AGPL-3.0 ([LICENSE](LICENSE)).
+- **Modified upstream files under `patch/src/`:** based on [`llama.cpp`](https://github.com/ggml-org/llama.cpp) (MIT License).
+- **Reference implementation (removed from this repo):** [`0xSero/turboquant`](https://github.com/0xSero/turboquant) (GPL-3.0).
