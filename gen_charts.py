@@ -128,6 +128,8 @@ def chart_throughput_by_context(runs: dict[str, dict]) -> None:
     ax.set_title("Generation Throughput by Context Tier", loc="left", pad=16)
     ax.text(0, 1.02, "Gemma-4-26B-A4B-it Q4_K_M  ·  RX 6750 XT 12 GB (Vulkan, ngl=24)  ·  bench_suite/results/raw.baseline.json",
             transform=ax.transAxes, fontsize=8.8, color="#64748b")
+    ax.text(0, -0.14, "Tier names are labels only: the prompts have at most 828 characters.",
+            transform=ax.transAxes, fontsize=8.8, color="#64748b")
     ax.legend(loc="lower left", ncol=2, fontsize=8.8)
 
     fig.savefig(OUT / "throughput_by_context.png")

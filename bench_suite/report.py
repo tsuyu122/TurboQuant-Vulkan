@@ -165,11 +165,11 @@ def build_report(raw: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--raw", default="bench_suite/results/raw.json")
     ap.add_argument("--out", default="bench_suite/results/RESULTS.md")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     raw_path = (ROOT / args.raw).resolve()
     out_path = (ROOT / args.out).resolve()

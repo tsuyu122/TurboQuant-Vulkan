@@ -268,8 +268,8 @@ void quantize(uint dst_idx, uint src_idx)
 }
 #endif
 
-#if defined(DATA_A_TQ3_2)
-// TQ3_2 quantization — MSE-optimized scale via 8-candidate grid search.
+#if defined(DATA_A_TQ3_2) || defined(DATA_A_TQ2_0)
+// TQ2_0 / TQ3_2 quantization — MSE-optimized scale via 8-candidate grid search.
 // Storage/codebook identical to TQ2_0 (10 B/block, 4-level {-d, -d/3, +d/3, +d}),
 // so VRAM and the decode path are byte-exact; only the chosen per-block scale `d`
 // differs from plain `amax`. For Gaussian/Laplace-like V activations this cuts
@@ -277,7 +277,7 @@ void quantize(uint dst_idx, uint src_idx)
 void quantize(uint dst_idx, uint src_idx)
 {
     float amax = 0.0;
-    [[unroll]] for (int j = 0; j < QUANT_K_TQ3_2; j++) {
+    [[unroll]] for (int j = 0; j < 32; j++) {
         const float v = abs(data_s[src_idx + j]);
         amax = max(amax, v);
     }
@@ -296,7 +296,7 @@ void quantize(uint dst_idx, uint src_idx)
         const float id    = (d_try > 0.0) ? 1.5 / d_try : 0.0;
         const float step  = d_try / 3.0;
         float err = 0.0;
-        for (int j = 0; j < QUANT_K_TQ3_2; ++j) {
+        for (int j = 0; j < 32; ++j) {
             const float x   = data_s[src_idx + j];
             const int   q   = clamp(int(round(x * id + 1.5)), 0, 3);
             const float dec = float(q * 2 - 3) * step;
@@ -314,7 +314,7 @@ void quantize(uint dst_idx, uint src_idx)
 
     data_q[dst_idx].d = float16_t(d);
 
-    [[unroll]] for (int b = 0; b < QUANT_K_TQ3_2 / 4; b++) {
+    [[unroll]] for (int b = 0; b < 32 / 4; b++) {
         uint byte_val = 0u;
         [[unroll]] for (int k = 0; k < 4; k++) {
             const float x = data_s[src_idx + b*4 + k];
@@ -339,36 +339,6 @@ void quantize(uint dst_idx, uint src_idx)
     const float id = (d != 0.0) ? 1.5 / d : 0.0;
     data_q[dst_idx].d = float16_t(d);
     [[unroll]] for (int b = 0; b < QUANT_K_TQ3_2 / 4; b++) {
-        uint byte_val = 0u;
-        [[unroll]] for (int k = 0; k < 4; k++) {
-            const float x = data_s[src_idx + b*4 + k];
-            const int q = clamp(int(round(x * id + 1.5)), 0, 3);
-            byte_val |= (uint(q) & 3u) << (k * 2);
-        }
-        data_q[dst_idx].qs[b] = uint8_t(byte_val);
-    }
-}
-#endif
-
-#if defined(DATA_A_TQ2_0)
-void quantize(uint dst_idx, uint src_idx)
-{
-    float amax = 0.0;
-
-    [[unroll]] for (int j = 0; j < QUANT_K_TQ2_0; j++) {
-        const float v = abs(data_s[src_idx + j]);
-        amax = max(amax, v);
-    }
-
-    // 4-level non-zero codebook: {-1, -1/3, +1/3, +1} * d (no zero level)
-    // id = 1.5/d maps [-d,d] → [-1.5, 1.5]; add 1.5 to get [0,3]
-    const float d  = amax;
-    const float id = (d != 0.0) ? 1.5 / d : 0.0;
-
-    data_q[dst_idx].d = float16_t(d);
-
-    // Pack 4 values per byte: quantize each to index in {0,1,2,3}
-    [[unroll]] for (int b = 0; b < QUANT_K_TQ2_0 / 4; b++) {
         uint byte_val = 0u;
         [[unroll]] for (int k = 0; k < 4; k++) {
             const float x = data_s[src_idx + b*4 + k];

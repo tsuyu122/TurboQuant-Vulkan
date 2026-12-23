@@ -1,2 +1,4 @@
 psutil
 huggingface-hub
+matplotlib
+numpy

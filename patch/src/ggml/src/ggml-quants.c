@@ -2303,36 +2303,11 @@ void quantize_row_tq1_0_ref(const float * GGML_RESTRICT x, block_tq1_0 * GGML_RE
     }
 }
 
+// The decoder only multiplies the four fixed levels by `d`, so the choice of `d`
+// is the encoder's alone. amax is a poor one (about twice the error on Gaussian
+// data); the TQ3_2 search writes the same block layout.
 void quantize_row_tq2_0_ref(const float * GGML_RESTRICT x, block_tq2_0 * GGML_RESTRICT y, int64_t k) {
-    assert(k % QK_TQ2_0 == 0);
-    const int64_t nb = k / QK_TQ2_0;
-
-    for (int64_t i = 0; i < nb; i++) {
-        float amax = 0.0f;
-
-        for (int j = 0; j < QK_TQ2_0; j++) {
-            amax = MAX(amax, fabsf(x[j]));
-        }
-
-        const float d = amax;
-        // 4-level uniform codebook: {-1, -1/3, +1/3, +1} × d
-        // id = 1.5/d maps [-d,d] → [-1.5, 1.5]; adding 1.5 gives [0,3]
-        const float id = d ? 1.5f/d : 0.0f;
-
-        y[i].d = GGML_FP32_TO_FP16(d);
-
-        // Pack 4 values per byte (2 bits each): 32 values = 8 bytes
-        for (int b = 0; b < QK_TQ2_0/4; b++) {
-            uint8_t q = 0;
-            for (int n = 0; n < 4; n++) {
-                int xi = (int)lroundf(x[b*4 + n] * id + 1.5f); // [−d,d]→[0,3]
-                xi = xi < 0 ? 0 : (xi > 3 ? 3 : xi);
-                q |= (uint8_t)(xi & 3) << (2*n);
-            }
-            y[i].qs[b] = q;
-        }
-        x += QK_TQ2_0;
-    }
+    quantize_row_tq3_2_ref(x, (block_tq3_2 *)y, k);
 }
 
 size_t quantize_tq1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {

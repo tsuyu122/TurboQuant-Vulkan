@@ -1,0 +1,2 @@
+# Patches must stay UTF-8 with LF endings, or git apply rejects them.
+*.patch text eol=lf

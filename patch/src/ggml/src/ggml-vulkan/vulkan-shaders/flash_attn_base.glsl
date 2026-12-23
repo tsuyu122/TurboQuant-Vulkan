@@ -846,7 +846,6 @@ void semi_quant_pv_accum(uint ib, uint iqs, uint a_offset, FLOAT_TYPE p_val, ino
 // from TQ3_0's 3-bit codebook). Same Lloyd-Max V decode; K uses algebraic.
 #if defined(DATA_A_TQ3_3)
 #define BLOCK_BYTE_SIZE 10
-#define TQ3_3_QK_SCALE 1.03
 
 #ifdef SEMI_QUANT_DISABLE
 FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
@@ -880,7 +879,7 @@ ACC_TYPE semi_quant_qk_dot(uint ib, uint iqs, uint a_offset, FLOAT_TYPEV4 q) {
     acc += ACC_TYPE(q.y) * ACC_TYPE(int((b >> 2u) & 3u) * 2 - 3);
     acc += ACC_TYPE(q.z) * ACC_TYPE(int((b >> 4u) & 3u) * 2 - 3);
     acc += ACC_TYPE(q.w) * ACC_TYPE(int((b >> 6u) & 3u) * 2 - 3);
-    return sv * acc * ACC_TYPE(TQ3_3_QK_SCALE);
+    return sv * acc;
 }
 
 void semi_quant_pv_accum(uint ib, uint iqs, uint a_offset, FLOAT_TYPE p_val, inout FLOAT_TYPEV4 out_acc) {
@@ -894,14 +893,12 @@ void semi_quant_pv_accum(uint ib, uint iqs, uint a_offset, FLOAT_TYPE p_val, ino
     int r1 = int((b >> 2u) & 3u) * 2 - 3;
     int r2 = int((b >> 4u) & 3u) * 2 - 3;
     int r3 = int((b >> 6u) & 3u) * 2 - 3;
-    FLOAT_TYPE m0 = (abs(r0) == 3) ? FLOAT_TYPE(1.510) : FLOAT_TYPE(1.358);
-    FLOAT_TYPE m1 = (abs(r1) == 3) ? FLOAT_TYPE(1.510) : FLOAT_TYPE(1.358);
-    FLOAT_TYPE m2 = (abs(r2) == 3) ? FLOAT_TYPE(1.510) : FLOAT_TYPE(1.358);
-    FLOAT_TYPE m3 = (abs(r3) == 3) ? FLOAT_TYPE(1.510) : FLOAT_TYPE(1.358);
-    out_acc.x += sv * FLOAT_TYPE(r0) * m0;
-    out_acc.y += sv * FLOAT_TYPE(r1) * m1;
-    out_acc.z += sv * FLOAT_TYPE(r2) * m2;
-    out_acc.w += sv * FLOAT_TYPE(r3) * m3;
+    // Plain levels: the encoder scales by amax and uniform levels, so remapping
+    // to Gaussian centroids here tripled the error.
+    out_acc.x += sv * FLOAT_TYPE(r0);
+    out_acc.y += sv * FLOAT_TYPE(r1);
+    out_acc.z += sv * FLOAT_TYPE(r2);
+    out_acc.w += sv * FLOAT_TYPE(r3);
 }
 #endif // SEMI_QUANT_DISABLE
 #endif // DATA_A_TQ3_3

@@ -55,6 +55,10 @@ kernel can reuse the TQ2_0 compute path with only a stride change.
 | mix          | 0.3197 | 0.2428 |  2.7% | 18.05 (−9.7%)  |
 | skew         | 0.2549 | 0.2070 |  0.0% | 18.00 (−10.0%) |
 
+The table above was measured with the former `MSE_GATE = 1.0844`, which let through blocks worse than
+zeroing them. With the 0.5 gate, `tq3_3_study.py` measures fallback rates of 1.6% (gauss), 47.2% (laplace),
+8.0% (mix) and 1.3% (skew).
+
 `MSE_GATE = 1.0844` (p99 of TQ2_0 MSE across all distributions). This is
 data-driven, not a magic constant: any block whose cold round-trip is at
 least as accurate as a 99-th-percentile TQ2_0 block passes. Worst-case
@@ -202,7 +206,7 @@ Only after all four are exhausted consider changing the 18 B budget.
 1. Uncomment `GGML_TYPE_TQ3_3` in `llama_src/common/arg.cpp`
    `kv_cache_types[]`.
 2. Update `README.md` KV compression table with measured Phase-3 numbers.
-3. Update `final_report.md` verdict from "disabled" to "production".
+3. Update the TQ3_3 status in `README.md`.
 4. Publish benchmark artefacts: `bench_tq3_3_v3_longctx.json`,
    `bench_tq3_3_v3_quality.json`.
 

@@ -141,7 +141,8 @@ def calibrate_gate(cold_mse: np.ndarray, tq2_0_mse: np.ndarray) -> float:
     the gate. Everything else falls back. This is a conservative,
     quality-preserving definition tied directly to the TQ2_0 baseline.
     """
-    return float(np.quantile(tq2_0_mse, 0.99))
+    # Capped well below 1.0, the score of a zeroed block.
+    return min(float(np.quantile(tq2_0_mse, 0.99)), 0.5)
 
 
 def summarise(name: str, blocks: np.ndarray) -> dict:

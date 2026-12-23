@@ -148,7 +148,9 @@ def block_reconstruction_mse(x: np.ndarray) -> float:
 # MSE ratio across all distributions, so any block the cold format
 # reconstructs at least as well as the 99-th percentile TQ2_0 block
 # passes the gate.
-MSE_GATE: float = 1.0844
+# The ratio is error over signal, so 1.0 is what zeroing the block scores: the
+# old value, 1.0844, let through blocks worse than that.
+MSE_GATE: float = 0.5
 
 
 def is_cold_fit(x: np.ndarray, gate: float | None = None) -> bool:

@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
 import pathlib
 import shlex
 import signal
@@ -51,16 +52,18 @@ from bench_suite.prompts import PROMPTS, CTX_TIERS
 # ---------------------------------------------------------------------------
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SERVER_BIN = ROOT / "llama_src" / "build_vulkan" / "bin" / "Release" / "llama-server.exe"
+# Built as described in the README; LLAMA_SERVER points anywhere else.
+SERVER_BIN = pathlib.Path(os.environ.get("LLAMA_SERVER") or ROOT / "llama.cpp" / "build" /
+                          "bin" / ("Release/llama-server.exe" if os.name == "nt" else "llama-server"))
 DEFAULT_MODEL = ROOT / "models" / "google_gemma-4-26B-A4B-it-Q4_K_M.gguf"
 
 # KV configs: (label, ctk, ctv)
-# KV configs: (label, ctk, ctv)
-# Trimmed to the tq3_1 vs new-tq3_2 comparison only — the other configs are
-# already characterised in the previous overnight run (raw.json.baseline).
 KV_CONFIGS: dict[str, tuple[str, str]] = {
-    "tq3_1":        ("tq3_0", "tq2_0"),    # published baseline (mixed KV)
-    "tq3_2":        ("tq3_0", "tq3_2"),    # new MSE-optimized V scale
+    "f16":   ("f16", "f16"),
+    "tq3_0": ("tq3_0", "tq3_0"),
+    "tq3_1": ("tq3_0", "tq2_0"),
+    "tq3_2": ("tq3_0", "tq3_2"),
+    "tq2_0": ("tq2_0", "tq2_0"),
 }
 
 # Descending ladder — try the largest context the GPU will accept, then

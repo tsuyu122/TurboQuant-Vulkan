@@ -73,3 +73,13 @@ def run() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(run())
+
+
+def test_gate_rejects_a_block_no_better_than_zero() -> None:
+    from turboquant import tq3_3_ref
+
+    assert tq3_3_ref.MSE_GATE < 1.0
+    spike = np.full(tq3_3_ref.QK_TQ3_3_COLD, 0.05, dtype=np.float32)
+    spike[0] = 100.0 * spike[1]
+    spike[1:] *= -1.0
+    assert tq3_3_ref.is_cold_fit(spike) == (tq3_3_ref.block_reconstruction_mse(spike) <= 0.5)
