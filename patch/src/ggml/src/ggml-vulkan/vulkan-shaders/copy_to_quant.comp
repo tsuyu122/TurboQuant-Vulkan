@@ -268,9 +268,9 @@ void quantize(uint dst_idx, uint src_idx)
 }
 #endif
 
-#if defined(DATA_A_TQ3_2) || defined(DATA_A_TQ2_0)
-// TQ2_0 / TQ3_2 quantization — MSE-optimized scale via 8-candidate grid search.
-// Storage/codebook identical to TQ2_0 (10 B/block, 4-level {-d, -d/3, +d/3, +d}),
+#if defined(DATA_A_TQ3_2) || defined(DATA_A_TQ2_KV)
+// TQ2_KV / TQ3_2 quantization — MSE-optimized scale via 8-candidate grid search.
+// Storage/codebook identical to TQ2_KV (10 B/block, 4-level {-d, -d/3, +d/3, +d}),
 // so VRAM and the decode path are byte-exact; only the chosen per-block scale `d`
 // differs from plain `amax`. For Gaussian/Laplace-like V activations this cuts
 // per-block reconstruction MSE by 45-65% vs d=amax (see turboquant study).

@@ -1,5 +1,5 @@
 diff --git a/common/arg.cpp b/common/arg.cpp
-index 3d0183ed7..8bee61668 100644
+index 3d0183e..6f20a44 100644
 --- a/common/arg.cpp
 +++ b/common/arg.cpp
 @@ -390,6 +390,19 @@ const std::vector<ggml_type> kv_cache_types = {
@@ -18,15 +18,15 @@ index 3d0183ed7..8bee61668 100644
 +    // that tolerates mismatched K/V block sizes — outside single-session
 +    // scope. Re-enable once the real architecture lands.
 +    // GGML_TYPE_TQ3_3,
-+    GGML_TYPE_TQ2_0,
++    GGML_TYPE_TQ2_KV,
  };
  
  static ggml_type kv_cache_type_from_str(const std::string & s) {
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index 11d3e8a81..b2c058b8d 100644
+index 11d3e8a..065dc59 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
-@@ -429,7 +429,10 @@ extern "C" {
+@@ -429,7 +429,11 @@ extern "C" {
          GGML_TYPE_MXFP4   = 39, // MXFP4 (1 block)
          GGML_TYPE_NVFP4   = 40, // NVFP4 (4 blocks, E4M3 scale)
          GGML_TYPE_Q1_0    = 41,
@@ -34,28 +34,26 @@ index 11d3e8a81..b2c058b8d 100644
 +        GGML_TYPE_TQ3_0   = 42, // TurboQuant-Lite 3-bit (Lloyd-Max optimal codebook)
 +        GGML_TYPE_TQ3_2   = 43, // TurboQuant 3-bit dynamic recency (recent=full, old=reduced)
 +        GGML_TYPE_TQ3_3   = 44, // TurboQuant 3-bit Lloyd-Max V + cross-quad decorrelation (compute-only)
-+        GGML_TYPE_COUNT   = 45,
++        GGML_TYPE_TQ2_KV  = 45, // 2-bit, 32-value blocks, for the KV cache
++        GGML_TYPE_COUNT   = 46,
      };
  
      // precision
 diff --git a/ggml/src/ggml-common.h b/ggml/src/ggml-common.h
-index f05683b44..473b2ab58 100644
+index f05683b..6bae407 100644
 --- a/ggml/src/ggml-common.h
 +++ b/ggml/src/ggml-common.h
-@@ -270,12 +270,38 @@ typedef struct {
- } block_tq1_0;
- static_assert(sizeof(block_tq1_0) == sizeof(ggml_half) + QK_K / 64 + (QK_K - 4 * QK_K / 64) / 5, "wrong tq1_0 block size/padding");
- 
--// 2.0625 bpw
-+// 2.0625 bpw (block size 32 for better scale precision)
-+#define QK_TQ2_0 32
- typedef struct {
--    uint8_t qs[QK_K/4]; // 2 bits per element
-+    uint8_t qs[QK_TQ2_0/4]; // 2 bits per element, 32*2=64 bits = 8 bytes
-     ggml_half d;
+@@ -277,6 +277,39 @@ typedef struct {
  } block_tq2_0;
--static_assert(sizeof(block_tq2_0) == sizeof(ggml_half) + QK_K / 4, "wrong tq2_0 block size/padding");
-+static_assert(sizeof(block_tq2_0) == sizeof(ggml_half) + QK_TQ2_0 / 4, "wrong tq2_0 block size/padding");
+ static_assert(sizeof(block_tq2_0) == sizeof(ggml_half) + QK_K / 4, "wrong tq2_0 block size/padding");
+ 
++// 2.0625 bpw (block size 32 for better scale precision)
++#define QK_TQ2_KV 32
++typedef struct {
++    uint8_t qs[QK_TQ2_KV/4]; // 2 bits per element, 32*2=64 bits = 8 bytes
++    ggml_half d;
++} block_tq2_kv;
++static_assert(sizeof(block_tq2_kv) == sizeof(ggml_half) + QK_TQ2_KV / 4, "wrong tq2_kv block size/padding");
 +
 +//
 +// TurboQuant-Lite quantization (Lloyd-Max optimal codebook)
@@ -69,10 +67,10 @@ index f05683b44..473b2ab58 100644
 +} block_tq3_0;
 +static_assert(sizeof(block_tq3_0) == sizeof(ggml_half) + QK_TQ3_0*3/8, "wrong tq3_0 block size/padding");
 +
-+// 2.0625 bpw - Enhanced TQ2_0 with recency-aware V decode in flash attention
++// 2.0625 bpw - Enhanced TQ2_KV with recency-aware V decode in flash attention
 +#define QK_TQ3_2 32
 +typedef struct {
-+    uint8_t qs[QK_TQ3_2/4]; // 2 bits per element, 32*2=64 bits = 8 bytes (same as TQ2_0)
++    uint8_t qs[QK_TQ3_2/4]; // 2 bits per element, 32*2=64 bits = 8 bytes (same as TQ2_KV)
 +    ggml_half d;
 +} block_tq3_2;
 +static_assert(sizeof(block_tq3_2) == sizeof(ggml_half) + QK_TQ3_2/4, "wrong tq3_2 block size/padding");
@@ -81,11 +79,12 @@ index f05683b44..473b2ab58 100644
 +// (Lloyd-Max V centroids + cross-quad decorrelation) applied in Vulkan FA kernel.
 +#define QK_TQ3_3 QK_TQ3_2
 +typedef block_tq3_2 block_tq3_3;
- 
++
  //
  // Super-block quantization structures
+ //
 diff --git a/ggml/src/ggml-cpu/arch-fallback.h b/ggml/src/ggml-cpu/arch-fallback.h
-index c589a213e..0058cd52a 100644
+index c589a21..55c5ce8 100644
 --- a/ggml/src/ggml-cpu/arch-fallback.h
 +++ b/ggml/src/ggml-cpu/arch-fallback.h
 @@ -19,6 +19,8 @@
@@ -93,7 +92,7 @@ index c589a213e..0058cd52a 100644
  #define ggml_vec_dot_tq1_0_q8_K_generic ggml_vec_dot_tq1_0_q8_K
  #define ggml_vec_dot_tq2_0_q8_K_generic ggml_vec_dot_tq2_0_q8_K
 +#define ggml_vec_dot_tq3_0_q8_0_generic ggml_vec_dot_tq3_0_q8_0
-+#define ggml_vec_dot_tq3_2_q8_K_generic ggml_vec_dot_tq3_2_q8_K
++#define ggml_vec_dot_tq3_2_q8_0_generic ggml_vec_dot_tq3_2_q8_0
  #define ggml_vec_dot_q2_K_q8_K_generic ggml_vec_dot_q2_K_q8_K
  #define ggml_vec_dot_q3_K_q8_K_generic ggml_vec_dot_q3_K_q8_K
  #define ggml_vec_dot_q4_K_q8_K_generic ggml_vec_dot_q4_K_q8_K
@@ -103,7 +102,7 @@ index c589a213e..0058cd52a 100644
  #elif defined(__aarch64__) || defined(__arm__) || defined(_M_ARM) || defined(_M_ARM64)
 +// quants.c
 +#define ggml_vec_dot_tq3_0_q8_0_generic ggml_vec_dot_tq3_0_q8_0
-+#define ggml_vec_dot_tq3_2_q8_K_generic ggml_vec_dot_tq3_2_q8_K
++#define ggml_vec_dot_tq3_2_q8_0_generic ggml_vec_dot_tq3_2_q8_0
  // repack.cpp
  #define ggml_quantize_mat_q8_K_4x4_generic ggml_quantize_mat_q8_K_4x4
  #define ggml_quantize_mat_q8_K_4x8_generic ggml_quantize_mat_q8_K_4x8
@@ -112,7 +111,7 @@ index c589a213e..0058cd52a 100644
  #define ggml_vec_dot_nvfp4_q8_0_generic ggml_vec_dot_nvfp4_q8_0
  #define ggml_vec_dot_q1_0_q8_0_generic ggml_vec_dot_q1_0_q8_0
 +#define ggml_vec_dot_tq3_0_q8_0_generic ggml_vec_dot_tq3_0_q8_0
-+#define ggml_vec_dot_tq3_2_q8_K_generic ggml_vec_dot_tq3_2_q8_K
++#define ggml_vec_dot_tq3_2_q8_0_generic ggml_vec_dot_tq3_2_q8_0
  // repack.cpp
  #define ggml_quantize_mat_q8_0_4x4_generic ggml_quantize_mat_q8_0_4x4
  #define ggml_quantize_mat_q8_K_4x4_generic ggml_quantize_mat_q8_K_4x4
@@ -121,7 +120,7 @@ index c589a213e..0058cd52a 100644
  #define ggml_vec_dot_tq1_0_q8_K_generic ggml_vec_dot_tq1_0_q8_K
  #define ggml_vec_dot_tq2_0_q8_K_generic ggml_vec_dot_tq2_0_q8_K
 +#define ggml_vec_dot_tq3_0_q8_0_generic ggml_vec_dot_tq3_0_q8_0
-+#define ggml_vec_dot_tq3_2_q8_K_generic ggml_vec_dot_tq3_2_q8_K
++#define ggml_vec_dot_tq3_2_q8_0_generic ggml_vec_dot_tq3_2_q8_0
  #define ggml_vec_dot_iq1_m_q8_K_generic ggml_vec_dot_iq1_m_q8_K
  // repack.cpp
  #define ggml_quantize_mat_q8_0_4x4_generic ggml_quantize_mat_q8_0_4x4
@@ -130,7 +129,7 @@ index c589a213e..0058cd52a 100644
  #define ggml_vec_dot_tq1_0_q8_K_generic ggml_vec_dot_tq1_0_q8_K
  #define ggml_vec_dot_tq2_0_q8_K_generic ggml_vec_dot_tq2_0_q8_K
 +#define ggml_vec_dot_tq3_0_q8_0_generic ggml_vec_dot_tq3_0_q8_0
-+#define ggml_vec_dot_tq3_2_q8_K_generic ggml_vec_dot_tq3_2_q8_K
++#define ggml_vec_dot_tq3_2_q8_0_generic ggml_vec_dot_tq3_2_q8_0
  #define ggml_vec_dot_iq1_m_q8_K_generic ggml_vec_dot_iq1_m_q8_K
  #define ggml_vec_dot_mxfp4_q8_0_generic ggml_vec_dot_mxfp4_q8_0
  #define ggml_vec_dot_nvfp4_q8_0_generic ggml_vec_dot_nvfp4_q8_0
@@ -139,7 +138,7 @@ index c589a213e..0058cd52a 100644
  #define ggml_vec_dot_nvfp4_q8_0_generic ggml_vec_dot_nvfp4_q8_0
  #define ggml_vec_dot_q1_0_q8_0_generic ggml_vec_dot_q1_0_q8_0
 +#define ggml_vec_dot_tq3_0_q8_0_generic ggml_vec_dot_tq3_0_q8_0
-+#define ggml_vec_dot_tq3_2_q8_K_generic ggml_vec_dot_tq3_2_q8_K
++#define ggml_vec_dot_tq3_2_q8_0_generic ggml_vec_dot_tq3_2_q8_0
  // repack.cpp
  #define ggml_quantize_mat_q8_0_4x1_generic ggml_quantize_mat_q8_0_4x1
  #define ggml_quantize_mat_q8_0_4x4_generic ggml_quantize_mat_q8_0_4x4
@@ -148,7 +147,7 @@ index c589a213e..0058cd52a 100644
  #define ggml_vec_dot_tq1_0_q8_K_generic ggml_vec_dot_tq1_0_q8_K
  #define ggml_vec_dot_tq2_0_q8_K_generic ggml_vec_dot_tq2_0_q8_K
 +#define ggml_vec_dot_tq3_0_q8_0_generic ggml_vec_dot_tq3_0_q8_0
-+#define ggml_vec_dot_tq3_2_q8_K_generic ggml_vec_dot_tq3_2_q8_K
++#define ggml_vec_dot_tq3_2_q8_0_generic ggml_vec_dot_tq3_2_q8_0
  #define ggml_vec_dot_q2_K_q8_K_generic ggml_vec_dot_q2_K_q8_K
  #define ggml_vec_dot_iq2_xxs_q8_K_generic ggml_vec_dot_iq2_xxs_q8_K
  #define ggml_vec_dot_iq2_xs_q8_K_generic ggml_vec_dot_iq2_xs_q8_K
@@ -157,18 +156,24 @@ index c589a213e..0058cd52a 100644
  #define ggml_vec_dot_tq1_0_q8_K_generic ggml_vec_dot_tq1_0_q8_K
  #define ggml_vec_dot_tq2_0_q8_K_generic ggml_vec_dot_tq2_0_q8_K
 +#define ggml_vec_dot_tq3_0_q8_0_generic ggml_vec_dot_tq3_0_q8_0
-+#define ggml_vec_dot_tq3_2_q8_K_generic ggml_vec_dot_tq3_2_q8_K
++#define ggml_vec_dot_tq3_2_q8_0_generic ggml_vec_dot_tq3_2_q8_0
  #define ggml_vec_dot_iq2_xxs_q8_K_generic ggml_vec_dot_iq2_xxs_q8_K
  #define ggml_vec_dot_iq2_xs_q8_K_generic ggml_vec_dot_iq2_xs_q8_K
  #define ggml_vec_dot_iq2_s_q8_K_generic ggml_vec_dot_iq2_s_q8_K
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 2b3eb5b5c..d9291475b 100644
+index 2b3eb5b..2a0ac45 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -396,6 +396,25 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
+@@ -396,6 +396,31 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
          .vec_dot_type             = GGML_TYPE_Q8_K,
          .nrows                    = 1,
      },
++    [GGML_TYPE_TQ2_KV] = {
++        .from_float               = quantize_row_tq2_kv,
++        .vec_dot                  = ggml_vec_dot_tq3_2_q8_0,
++        .vec_dot_type             = GGML_TYPE_Q8_0,
++        .nrows                    = 1,
++    },
 +    [GGML_TYPE_TQ3_0] = {
 +        .from_float               = quantize_row_tq3_0,
 +        .vec_dot                  = ggml_vec_dot_tq3_0_q8_0,
@@ -177,28 +182,33 @@ index 2b3eb5b5c..d9291475b 100644
 +    },
 +    [GGML_TYPE_TQ3_2] = {
 +        .from_float               = quantize_row_tq3_2,
-+        .vec_dot                  = ggml_vec_dot_tq3_2_q8_K,
-+        .vec_dot_type             = GGML_TYPE_Q8_K,
++        .vec_dot                  = ggml_vec_dot_tq3_2_q8_0,
++        .vec_dot_type             = GGML_TYPE_Q8_0,
 +        .nrows                    = 1,
 +    },
 +    [GGML_TYPE_TQ3_3] = {
 +        // Aliased to TQ3_2 on CPU; Vulkan decode kernel differs.
 +        .from_float               = quantize_row_tq3_2,
-+        .vec_dot                  = ggml_vec_dot_tq3_2_q8_K,
-+        .vec_dot_type             = GGML_TYPE_Q8_K,
++        .vec_dot                  = ggml_vec_dot_tq3_2_q8_0,
++        .vec_dot_type             = GGML_TYPE_Q8_0,
 +        .nrows                    = 1,
 +    },
      [GGML_TYPE_I32] = {
          .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_i32,
      },
 diff --git a/ggml/src/ggml-cpu/quants.c b/ggml/src/ggml-cpu/quants.c
-index f66127c22..1f589be54 100644
+index f66127c..9061d79 100644
 --- a/ggml/src/ggml-cpu/quants.c
 +++ b/ggml/src/ggml-cpu/quants.c
-@@ -112,6 +112,21 @@ void quantize_row_tq2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy,
+@@ -112,6 +112,26 @@ void quantize_row_tq2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy,
      quantize_row_tq2_0_ref(x, y, k);
  }
  
++void quantize_row_tq2_kv(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
++    assert(k % QK_TQ2_KV == 0);
++    quantize_row_tq2_kv_ref(x, vy, k);
++}
++
 +// ====================== TurboQuant-Lite 3-bit
 +
 +void quantize_row_tq3_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
@@ -207,7 +217,7 @@ index f66127c22..1f589be54 100644
 +    quantize_row_tq3_0_ref(x, y, k);
 +}
 +
-+// TQ3_2: same block format as TQ2_0 — enhanced decode in FA shader
++// TQ3_2: same block format as TQ2_KV — enhanced decode in FA shader
 +void quantize_row_tq3_2(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
 +    assert(k % QK_TQ3_2 == 0);
 +    block_tq3_2 * GGML_RESTRICT y = vy;
@@ -217,7 +227,7 @@ index f66127c22..1f589be54 100644
  //===================================== Q8_K ==============================================
  
  void quantize_row_q8_K_generic(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
-@@ -505,6 +520,71 @@ void ggml_vec_dot_tq2_0_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs,
+@@ -505,6 +525,95 @@ void ggml_vec_dot_tq2_0_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs,
      *s = sumf;
  }
  
@@ -281,78 +291,96 @@ index f66127c22..1f589be54 100644
 +    *s = sumf;
 +}
 +
-+// TQ3_2: same dot product as TQ2_0 (difference is FA shader enhanced V decode)
-+void ggml_vec_dot_tq3_2_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
-+    ggml_vec_dot_tq2_0_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
++// 2-bit, 32-value blocks (TQ2_KV, TQ3_2, TQ3_3) against q8_0: four levels, -d, -d/3, +d/3, +d
++void ggml_vec_dot_tq3_2_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
++    assert(n % QK_TQ3_2 == 0);
++    assert(QK_TQ3_2 == QK8_0);
++    assert(nrc == 1);
++    UNUSED(nrc);
++    UNUSED(bx);
++    UNUSED(by);
++    UNUSED(bs);
++
++    const block_tq3_2 * GGML_RESTRICT x = vx;
++    const block_q8_0  * GGML_RESTRICT y = vy;
++
++    float sumf = 0.0f;
++
++    for (int ib = 0; ib < n / QK_TQ3_2; ++ib) {
++        int sumi = 0;
++        for (int b = 0; b < QK_TQ3_2 / 4; ++b) {
++            for (int j = 0; j < 4; ++j) {
++                const int q = (x[ib].qs[b] >> (2 * j)) & 3;
++                sumi += (2 * q - 3) * y[ib].qs[4 * b + j];
++            }
++        }
++        sumf += (float) sumi * (GGML_CPU_FP16_TO_FP32(x[ib].d) / 3.0f) * GGML_CPU_FP16_TO_FP32(y[ib].d);
++    }
++
++    *s = sumf;
 +}
 +
  void ggml_vec_dot_q2_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
      assert(nrc == 1);
      UNUSED(nrc);
 diff --git a/ggml/src/ggml-cpu/quants.h b/ggml/src/ggml-cpu/quants.h
-index d4bc87a1c..135416f7c 100644
+index d4bc87a..37ce58a 100644
 --- a/ggml/src/ggml-cpu/quants.h
 +++ b/ggml/src/ggml-cpu/quants.h
-@@ -32,6 +32,8 @@ void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
+@@ -32,6 +32,9 @@ void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
  
  void quantize_row_tq1_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
  void quantize_row_tq2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
++void quantize_row_tq2_kv(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
 +void quantize_row_tq3_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
 +void quantize_row_tq3_2(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
  
  void quantize_row_iq4_nl (const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
  void quantize_row_iq4_xs (const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
-@@ -55,6 +57,8 @@ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
+@@ -55,6 +58,8 @@ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
  
  void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_tq2_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 +void ggml_vec_dot_tq3_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
-+void ggml_vec_dot_tq3_2_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++void ggml_vec_dot_tq3_2_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  
  void ggml_vec_dot_iq2_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_iq2_xs_q8_K (int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
-@@ -82,6 +86,8 @@ void ggml_vec_dot_nvfp4_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs,
+@@ -82,6 +87,8 @@ void ggml_vec_dot_nvfp4_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs,
  
  void ggml_vec_dot_tq1_0_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_tq2_0_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 +void ggml_vec_dot_tq3_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
-+void ggml_vec_dot_tq3_2_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++void ggml_vec_dot_tq3_2_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  
  void ggml_vec_dot_q2_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_q3_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
-index 15443aa55..0b3fe77be 100644
+index 15443aa..b4e6746 100644
 --- a/ggml/src/ggml-quants.c
 +++ b/ggml/src/ggml-quants.c
-@@ -2303,49 +2303,96 @@ void quantize_row_tq1_0_ref(const float * GGML_RESTRICT x, block_tq1_0 * GGML_RE
+@@ -2335,6 +2335,13 @@ void quantize_row_tq2_0_ref(const float * GGML_RESTRICT x, block_tq2_0 * GGML_RE
      }
  }
  
 +// The decoder only multiplies the four fixed levels by `d`, so the choice of `d`
 +// is the encoder's alone. amax is a poor one (about twice the error on Gaussian
 +// data); the TQ3_2 search writes the same block layout.
- void quantize_row_tq2_0_ref(const float * GGML_RESTRICT x, block_tq2_0 * GGML_RESTRICT y, int64_t k) {
--    assert(k % QK_K == 0);
--    const int64_t nb = k / QK_K;
++void quantize_row_tq2_kv_ref(const float * GGML_RESTRICT x, block_tq2_kv * GGML_RESTRICT y, int64_t k) {
 +    quantize_row_tq3_2_ref(x, (block_tq3_2 *)y, k);
 +}
++
+ size_t quantize_tq1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+     (void)quant_weights; // not used
+     const size_t row_size = ggml_row_size(GGML_TYPE_TQ1_0, n_per_row);
+@@ -2349,6 +2356,85 @@ size_t quantize_tq2_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
+     return nrow * row_size;
+ }
  
--    for (int64_t i = 0; i < nb; i++) {
--        float amax = 0.0f; // absolute max
-+size_t quantize_tq1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
++size_t quantize_tq2_kv(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
 +    (void)quant_weights; // not used
-+    const size_t row_size = ggml_row_size(GGML_TYPE_TQ1_0, n_per_row);
-+    quantize_row_tq1_0_ref(src, dst, (int64_t)nrow*n_per_row);
-+    return nrow * row_size;
-+}
- 
--        for (int j = 0; j < QK_K; j++) {
--            const float v = x[j];
--            amax = MAX(amax, fabsf(v));
-+size_t quantize_tq2_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
-+    (void)quant_weights; // not used
-+    const size_t row_size = ggml_row_size(GGML_TYPE_TQ2_0, n_per_row);
-+    quantize_row_tq2_0_ref(src, dst, (int64_t)nrow*n_per_row);
++    const size_t row_size = ggml_row_size(GGML_TYPE_TQ2_KV, n_per_row);
++    quantize_row_tq2_kv_ref(src, dst, (int64_t)nrow*n_per_row);
 +    return nrow * row_size;
 +}
 +
@@ -363,7 +391,7 @@ index 15443aa55..0b3fe77be 100644
 +    return nrow * row_size;
 +}
 +
-+// TQ3_2: same block format as TQ2_0, but scale `d` is chosen by an 8-candidate
++// TQ3_2: same block format as TQ2_KV, but scale `d` is chosen by an 8-candidate
 +// MSE grid search instead of amax (~50% per-block MSE reduction on realistic
 +// V distributions while keeping byte layout and decode path identical).
 +void quantize_row_tq3_2_ref(const float * GGML_RESTRICT x, block_tq3_2 * GGML_RESTRICT y, int64_t k) {
@@ -377,10 +405,8 @@ index 15443aa55..0b3fe77be 100644
 +        for (int j = 0; j < QK_TQ3_2; ++j) {
 +            const float v = fabsf(x[j]);
 +            if (v > amax) amax = v;
-         }
- 
--        const float d = amax;
--        const float id = d ? 1.0f/d : 0.0f;
++        }
++
 +        float best_d = amax;
 +        float best_err = INFINITY;
 +        for (int s = 0; s < 8; ++s) {
@@ -403,81 +429,57 @@ index 15443aa55..0b3fe77be 100644
 +
 +        const float d  = best_d;
 +        const float id = d > 0.0f ? 1.5f / d : 0.0f;
- 
-         y[i].d = GGML_FP32_TO_FP16(d);
- 
--        for (size_t j = 0; j < sizeof(y->qs); j += 32) {
--            for (size_t m = 0; m < 32; ++m) {
--                uint8_t q = 0;
--                for (size_t n = 0; n < 4; ++n) {
--                    // -1, 0, 1 -> 0, 1, 2
--                    int xi = lroundf(x[m + n*32] * id) + 1;
--                    q += (xi & 3) << (2*n);
--                }
--                y[i].qs[j + m] = q;
++
++        y[i].d = GGML_FP32_TO_FP16(d);
++
 +        for (int b = 0; b < QK_TQ3_2 / 4; ++b) {
 +            uint8_t q_byte = 0;
 +            for (int n = 0; n < 4; ++n) {
 +                int q = (int)lroundf(x[b*4 + n] * id + 1.5f);
 +                if (q < 0) q = 0; else if (q > 3) q = 3;
 +                q_byte |= (uint8_t)(q & 3) << (2*n);
-             }
--            x += 4*32;
++            }
 +            y[i].qs[b] = q_byte;
-         }
++        }
 +        x += QK_TQ3_2;
-     }
- }
- 
--size_t quantize_tq1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
--    (void)quant_weights; // not used
--    const size_t row_size = ggml_row_size(GGML_TYPE_TQ1_0, n_per_row);
--    quantize_row_tq1_0_ref(src, dst, (int64_t)nrow*n_per_row);
--    return nrow * row_size;
++    }
++}
++
 +void dequantize_row_tq3_2(const block_tq3_2 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
-+    dequantize_row_tq2_0((const block_tq2_0 *)x, y, k);
- }
- 
--size_t quantize_tq2_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
--    (void)quant_weights; // not used
--    const size_t row_size = ggml_row_size(GGML_TYPE_TQ2_0, n_per_row);
--    quantize_row_tq2_0_ref(src, dst, (int64_t)nrow*n_per_row);
++    dequantize_row_tq2_kv((const block_tq2_kv *)x, y, k);
++}
++
 +size_t quantize_tq3_2(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
 +    (void)quant_weights;
 +    const size_t row_size = ggml_row_size(GGML_TYPE_TQ3_2, n_per_row);
 +    quantize_row_tq3_2_ref(src, dst, (int64_t)nrow*n_per_row);
-     return nrow * row_size;
++    return nrow * row_size;
++}
++
+ void dequantize_row_tq1_0(const block_tq1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+     assert(k % QK_K == 0);
+     const int64_t nb = k / QK_K;
+@@ -2407,6 +2493,148 @@ void dequantize_row_tq2_0(const block_tq2_0 * GGML_RESTRICT x, float * GGML_REST
+     }
  }
  
-@@ -2389,24 +2436,147 @@ void dequantize_row_tq1_0(const block_tq1_0 * GGML_RESTRICT x, float * GGML_REST
- }
- 
- void dequantize_row_tq2_0(const block_tq2_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
--    assert(k % QK_K == 0);
--    const int64_t nb = k / QK_K;
-+    assert(k % QK_TQ2_0 == 0);
-+    const int64_t nb = k / QK_TQ2_0;
- 
-     for (int64_t i = 0; i < nb; ++i) {
--
-         const float d = GGML_FP16_TO_FP32(x[i].d);
- 
--        for (size_t j = 0; j < sizeof(x->qs); j += 32) {
--            for (size_t l = 0; l < 4; ++l) {
--                for (size_t m = 0; m < 32; ++m) {
--                    int8_t q = (x[i].qs[j + m] >> (l*2)) & 3;
--                    *y++ = (float) (q - 1) * d;
--                }
-+        for (int b = 0; b < QK_TQ2_0/4; b++) {
++void dequantize_row_tq2_kv(const block_tq2_kv * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
++    assert(k % QK_TQ2_KV == 0);
++    const int64_t nb = k / QK_TQ2_KV;
++
++    for (int64_t i = 0; i < nb; ++i) {
++        const float d = GGML_FP16_TO_FP32(x[i].d);
++
++        for (int b = 0; b < QK_TQ2_KV/4; b++) {
 +            for (int n = 0; n < 4; n++) {
 +                int q = (x[i].qs[b] >> (n*2)) & 3;
 +                // 4-level codebook: idx*2-3 gives {-3,-1,+1,+3}; divide by 3
 +                *y++ = (float)(q * 2 - 3) * (d / 3.0f);
-             }
-         }
-     }
- }
- 
++            }
++        }
++    }
++}
++
 +// ====================== TurboQuant-Lite 3-bit quantization ======================
 +//
 +// Uses a Gaussian Lloyd-Max optimal codebook with 8 levels (3 bits).
@@ -607,32 +609,35 @@ index 15443aa55..0b3fe77be 100644
  
  void dequantize_row_iq2_xxs(const block_iq2_xxs * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
 diff --git a/ggml/src/ggml-quants.h b/ggml/src/ggml-quants.h
-index d56c86da8..67ba80a98 100644
+index d56c86d..a9a5cb5 100644
 --- a/ggml/src/ggml-quants.h
 +++ b/ggml/src/ggml-quants.h
-@@ -34,6 +34,8 @@ GGML_API void quantize_row_q8_K_ref(const float * GGML_RESTRICT x, block_q8_K *
+@@ -34,6 +34,9 @@ GGML_API void quantize_row_q8_K_ref(const float * GGML_RESTRICT x, block_q8_K *
  
  GGML_API void quantize_row_tq1_0_ref(const float * GGML_RESTRICT x, block_tq1_0 * GGML_RESTRICT y, int64_t k);
  GGML_API void quantize_row_tq2_0_ref(const float * GGML_RESTRICT x, block_tq2_0 * GGML_RESTRICT y, int64_t k);
++GGML_API void quantize_row_tq2_kv_ref(const float * GGML_RESTRICT x, block_tq2_kv * GGML_RESTRICT y, int64_t k);
 +GGML_API void quantize_row_tq3_0_ref(const float * GGML_RESTRICT x, block_tq3_0 * GGML_RESTRICT y, int64_t k);
 +GGML_API void quantize_row_tq3_2_ref(const float * GGML_RESTRICT x, block_tq3_2 * GGML_RESTRICT y, int64_t k);
  
  GGML_API void quantize_row_iq3_xxs_ref(const float * GGML_RESTRICT x, block_iq3_xxs * GGML_RESTRICT y, int64_t k);
  GGML_API void quantize_row_iq4_nl_ref (const float * GGML_RESTRICT x, block_iq4_nl  * GGML_RESTRICT y, int64_t k);
-@@ -62,6 +64,9 @@ GGML_API void dequantize_row_q8_K(const block_q8_K * GGML_RESTRICT x, float * GG
+@@ -62,6 +65,10 @@ GGML_API void dequantize_row_q8_K(const block_q8_K * GGML_RESTRICT x, float * GG
  
  GGML_API void dequantize_row_tq1_0(const block_tq1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
  GGML_API void dequantize_row_tq2_0(const block_tq2_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
++GGML_API void dequantize_row_tq2_kv(const block_tq2_kv * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 +GGML_API void dequantize_row_tq3_0(const block_tq3_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 +
 +GGML_API void dequantize_row_tq3_2(const block_tq3_2 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
  
  GGML_API void dequantize_row_iq2_xxs(const block_iq2_xxs * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
  GGML_API void dequantize_row_iq2_xs (const block_iq2_xs  * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
-@@ -86,6 +91,9 @@ GGML_API size_t quantize_iq3_s  (const float * GGML_RESTRICT src, void * GGML_RE
+@@ -86,6 +93,10 @@ GGML_API size_t quantize_iq3_s  (const float * GGML_RESTRICT src, void * GGML_RE
  
  GGML_API size_t quantize_tq1_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
  GGML_API size_t quantize_tq2_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
++GGML_API size_t quantize_tq2_kv(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
 +GGML_API size_t quantize_tq3_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
 +
 +GGML_API size_t quantize_tq3_2(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
@@ -640,14 +645,14 @@ index d56c86da8..67ba80a98 100644
  GGML_API size_t quantize_q2_K(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
  GGML_API size_t quantize_q3_K(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 977aff62d..1fb3069b1 100644
+index 977aff6..d585e1e 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -842,6 +842,15 @@ struct vk_device_struct {
  
      std::map<vk_fa_pipeline_state, vk_pipeline> pipeline_flash_attn_f32_f16[GGML_TYPE_COUNT];
  
-+    // Mixed KV: K=TQ3_0 + V=TQ2_0
++    // Mixed KV: K=TQ3_0 + V=TQ2_KV
 +    std::map<vk_fa_pipeline_state, vk_pipeline> pipeline_flash_attn_tq3k_tq2v;
 +
 +    // Mixed KV: K=TQ3_0 + V=TQ3_2 (enhanced V decode with recency window)
@@ -675,7 +680,7 @@ index 977aff62d..1fb3069b1 100644
 +    // AMD RDNA: use a wider KV tile for ternary types at large context to amortize dequant overhead.
 +    // shmem_staging is already enabled for RDNA non-GCN; the fallback below auto-disables it if Bc is too large.
 +    if (device->vendor_id == VK_VENDOR_ID_AMD && device->architecture != AMD_GCN &&
-+        (kv_type == GGML_TYPE_TQ3_0 || kv_type == GGML_TYPE_TQ3_2 || kv_type == GGML_TYPE_TQ3_3 || kv_type == GGML_TYPE_TQ2_0) && n_kv >= 32768) {
++        (kv_type == GGML_TYPE_TQ3_0 || kv_type == GGML_TYPE_TQ3_2 || kv_type == GGML_TYPE_TQ3_3 || kv_type == GGML_TYPE_TQ2_KV) && n_kv >= 32768) {
 +        if (n_rows == 1) {
 +            result.block_cols = 128;   // 64 → 128
 +        } else if (!(D & 8)) {
@@ -694,7 +699,7 @@ index 977aff62d..1fb3069b1 100644
 +
 +    // TQ types use semi-quantized compute — kvsh[] staging is compile-time excluded in the shader,
 +    // so allocating the shared memory would be pure waste that reduces occupancy.
-+    if (kv_type == GGML_TYPE_TQ3_0 || kv_type == GGML_TYPE_TQ3_2 || kv_type == GGML_TYPE_TQ3_3 || kv_type == GGML_TYPE_TQ2_0) {
++    if (kv_type == GGML_TYPE_TQ3_0 || kv_type == GGML_TYPE_TQ3_2 || kv_type == GGML_TYPE_TQ3_3 || kv_type == GGML_TYPE_TQ2_KV) {
 +        result.shmem_staging = 0;
 +    }
  
@@ -731,7 +736,7 @@ index 977aff62d..1fb3069b1 100644
      }
  
 +    // TQ types: semi-quantized compute only implemented in FA_SCALAR path
-+    if ((kv_type == GGML_TYPE_TQ3_0 || kv_type == GGML_TYPE_TQ3_2 || kv_type == GGML_TYPE_TQ3_3 || kv_type == GGML_TYPE_TQ2_0) && path != FA_SCALAR) {
++    if ((kv_type == GGML_TYPE_TQ3_0 || kv_type == GGML_TYPE_TQ3_2 || kv_type == GGML_TYPE_TQ3_3 || kv_type == GGML_TYPE_TQ2_KV) && path != FA_SCALAR) {
 +        path = FA_SCALAR;
 +    }
 +
@@ -745,7 +750,7 @@ index 977aff62d..1fb3069b1 100644
 +        CREATE_FA(GGML_TYPE_TQ3_0, tq3_0, FA_SCALAR, )
 +        CREATE_FA(GGML_TYPE_TQ3_2, tq3_2, FA_SCALAR, )
 +        CREATE_FA(GGML_TYPE_TQ3_3, tq3_3, FA_SCALAR, )
-+        CREATE_FA(GGML_TYPE_TQ2_0, tq2_0, FA_SCALAR, )
++        CREATE_FA(GGML_TYPE_TQ2_KV, tq2_kv, FA_SCALAR, )
      } else {
          CREATE_FA(GGML_TYPE_F32, f32, FA_SCALAR, _fp32)
          CREATE_FA(GGML_TYPE_F16, f16, FA_SCALAR, _fp32)
@@ -756,7 +761,7 @@ index 977aff62d..1fb3069b1 100644
 +        CREATE_FA(GGML_TYPE_TQ3_0, tq3_0, FA_SCALAR, _fp32)
 +        CREATE_FA(GGML_TYPE_TQ3_2, tq3_2, FA_SCALAR, _fp32)
 +        CREATE_FA(GGML_TYPE_TQ3_3, tq3_3, FA_SCALAR, _fp32)
-+        CREATE_FA(GGML_TYPE_TQ2_0, tq2_0, FA_SCALAR, _fp32)
++        CREATE_FA(GGML_TYPE_TQ2_KV, tq2_kv, FA_SCALAR, _fp32)
      }
  #if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
      if (device->coopmat1_fa_support) {
@@ -777,7 +782,7 @@ index 977aff62d..1fb3069b1 100644
  #endif
  #undef CREATE_FA
  
-+    // Mixed KV: K=TQ3_0 + V=TQ2_0 (scalar path only)
++    // Mixed KV: K=TQ3_0 + V=TQ2_KV (scalar path only)
 +    for (auto &fa : device->pipeline_flash_attn_tq3k_tq2v) {
 +        FaCodePath path = fa.first.path;
 +        uint32_t Br = fa.first.Br;
@@ -864,7 +869,7 @@ index 977aff62d..1fb3069b1 100644
      ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_MXFP4],   "dequant_mxfp4",   dequant_mxfp4_len,   dequant_mxfp4_data,   "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
 +    ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_TQ3_0],   "dequant_tq3_0",   dequant_tq3_0_len,   dequant_tq3_0_data,   "main", 2, 5 * sizeof(uint32_t), {256, 1, 1}, {}, 1);
 +    ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_TQ3_2],   "dequant_tq3_2",   dequant_tq3_2_len,   dequant_tq3_2_data,   "main", 2, 5 * sizeof(uint32_t), {256, 1, 1}, {}, 1);
-+    ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_TQ2_0],   "dequant_tq2_0",   dequant_tq2_0_len,   dequant_tq2_0_data,   "main", 2, 5 * sizeof(uint32_t), {256, 1, 1}, {}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_TQ2_KV],   "dequant_tq2_kv",   dequant_tq2_kv_len,   dequant_tq2_kv_data,   "main", 2, 5 * sizeof(uint32_t), {256, 1, 1}, {}, 1);
  
      // get_rows
      ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_F32 ], "get_rows_f32",  get_rows_f32_len,  get_rows_f32_data,  "main", 3, sizeof(vk_op_binary_push_constants), { 512, 1, 1}, {}, 1);
@@ -874,7 +879,7 @@ index 977aff62d..1fb3069b1 100644
      ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_MXFP4],   "get_rows_mxfp4",   get_rows_mxfp4_len,   get_rows_mxfp4_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
 +    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_TQ3_0],   "get_rows_tq3_0",   get_rows_tq3_0_len,   get_rows_tq3_0_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
 +    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_TQ3_2],   "get_rows_tq3_2",   get_rows_tq3_2_len,   get_rows_tq3_2_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-+    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_TQ2_0],   "get_rows_tq2_0",   get_rows_tq2_0_len,   get_rows_tq2_0_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_TQ2_KV],   "get_rows_tq2_kv",   get_rows_tq2_kv_len,   get_rows_tq2_kv_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
      ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_I32],     "get_rows_i32",     get_rows_i32_len,     get_rows_i32_data,     "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
  
      ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_F32 ], "get_rows_f32_f32",  get_rows_f32_f32_len,  get_rows_f32_f32_data,  "main", 3, sizeof(vk_op_binary_push_constants), { 512, 1, 1}, {}, 1);
@@ -884,7 +889,7 @@ index 977aff62d..1fb3069b1 100644
      ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_MXFP4],   "get_rows_mxfp4_f32",   get_rows_mxfp4_f32_len,   get_rows_mxfp4_f32_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
 +    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_TQ3_0],   "get_rows_tq3_0_f32",   get_rows_tq3_0_f32_len,   get_rows_tq3_0_f32_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
 +    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_TQ3_2],   "get_rows_tq3_2_f32",   get_rows_tq3_2_f32_len,   get_rows_tq3_2_f32_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-+    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_TQ2_0],   "get_rows_tq2_0_f32",   get_rows_tq2_0_f32_len,   get_rows_tq2_0_f32_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_TQ2_KV],   "get_rows_tq2_kv_f32",   get_rows_tq2_kv_f32_len,   get_rows_tq2_kv_f32_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
  
      ggml_vk_create_pipeline(device, device->pipeline_matmul_split_k_reduce, "split_k_reduce", split_k_reduce_len, split_k_reduce_data, "main", 2, 2 * sizeof(uint32_t), {256 * 4, 1, 1}, {}, 1);
      ggml_vk_create_pipeline(device, device->pipeline_flash_attn_split_k_reduce, "fa_split_k_reduce", fa_split_k_reduce_len, fa_split_k_reduce_data, "main", 3, sizeof(vk_op_flash_attn_split_k_reduce_push_constants), {1, device->subgroup_size, 1}, {device->subgroup_size}, 1, true);
@@ -894,7 +899,7 @@ index 977aff62d..1fb3069b1 100644
          ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_IQ4_NL], "cpy_f32_iq4_nl", cpy_f32_iq4_nl_rte_len, cpy_f32_iq4_nl_rte_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
 +        ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_TQ3_0], "cpy_f32_tq3_0", cpy_f32_tq3_0_rte_len, cpy_f32_tq3_0_rte_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
 +        ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_TQ3_2], "cpy_f32_tq3_2", cpy_f32_tq3_2_rte_len, cpy_f32_tq3_2_rte_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
-+        ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_TQ2_0], "cpy_f32_tq2_0", cpy_f32_tq2_0_rte_len, cpy_f32_tq2_0_rte_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_TQ2_KV], "cpy_f32_tq2_kv", cpy_f32_tq2_kv_rte_len, cpy_f32_tq2_kv_rte_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
      } else {
          ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_Q1_0], "cpy_f32_q1_0", cpy_f32_q1_0_len, cpy_f32_q1_0_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
          ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_Q4_0], "cpy_f32_q4_0", cpy_f32_q4_0_len, cpy_f32_q4_0_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
@@ -905,7 +910,7 @@ index 977aff62d..1fb3069b1 100644
 +        ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_TQ3_0], "cpy_f32_tq3_0", cpy_f32_tq3_0_len, cpy_f32_tq3_0_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
 +        ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_TQ3_2], "cpy_f32_tq3_2", cpy_f32_tq3_2_len, cpy_f32_tq3_2_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
 +        ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_TQ3_3], "cpy_f32_tq3_3", cpy_f32_tq3_3_len, cpy_f32_tq3_3_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
-+        ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_TQ2_0], "cpy_f32_tq2_0", cpy_f32_tq2_0_len, cpy_f32_tq2_0_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_TQ2_KV], "cpy_f32_tq2_kv", cpy_f32_tq2_kv_len, cpy_f32_tq2_kv_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
      }
  
  #define SET_ROWS(itype, rte) \
@@ -918,7 +923,7 @@ index 977aff62d..1fb3069b1 100644
 +        ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [GGML_TYPE_TQ3_0], "set_rows_tq3_0" #itype, set_rows_tq3_0 ## itype ## rte ## _len, set_rows_tq3_0 ## itype ## rte ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
 +        ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [GGML_TYPE_TQ3_2], "set_rows_tq3_2" #itype, set_rows_tq3_2 ## itype ## rte ## _len, set_rows_tq3_2 ## itype ## rte ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
 +        ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [GGML_TYPE_TQ3_3], "set_rows_tq3_3" #itype, set_rows_tq3_3 ## itype ## rte ## _len, set_rows_tq3_3 ## itype ## rte ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
-+        ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [GGML_TYPE_TQ2_0], "set_rows_tq2_0" #itype, set_rows_tq2_0 ## itype ## rte ## _len, set_rows_tq2_0 ## itype ## rte ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
++        ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [GGML_TYPE_TQ2_KV], "set_rows_tq2_kv" #itype, set_rows_tq2_kv ## itype ## rte ## _len, set_rows_tq2_kv ## itype ## rte ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
  
      if (device->float_controls_rte_fp16) {
          SET_ROWS(_i32, _rte)
@@ -929,7 +934,7 @@ index 977aff62d..1fb3069b1 100644
 +    ggml_vk_create_pipeline(device, device->pipeline_cpy_quant_f32[GGML_TYPE_TQ3_0], "cpy_tq3_0_f32", cpy_tq3_0_f32_len, cpy_tq3_0_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {(uint32_t)ggml_blck_size(GGML_TYPE_TQ3_0), 1, 1}, {}, 1);
 +    ggml_vk_create_pipeline(device, device->pipeline_cpy_quant_f32[GGML_TYPE_TQ3_2], "cpy_tq3_2_f32", cpy_tq3_2_f32_len, cpy_tq3_2_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {(uint32_t)ggml_blck_size(GGML_TYPE_TQ3_2), 1, 1}, {}, 1);
 +    ggml_vk_create_pipeline(device, device->pipeline_cpy_quant_f32[GGML_TYPE_TQ3_3], "cpy_tq3_3_f32", cpy_tq3_3_f32_len, cpy_tq3_3_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {(uint32_t)ggml_blck_size(GGML_TYPE_TQ3_3), 1, 1}, {}, 1);
-+    ggml_vk_create_pipeline(device, device->pipeline_cpy_quant_f32[GGML_TYPE_TQ2_0], "cpy_tq2_0_f32", cpy_tq2_0_f32_len, cpy_tq2_0_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {(uint32_t)ggml_blck_size(GGML_TYPE_TQ2_0), 1, 1}, {}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_cpy_quant_f32[GGML_TYPE_TQ2_KV], "cpy_tq2_kv_f32", cpy_tq2_kv_f32_len, cpy_tq2_kv_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {(uint32_t)ggml_blck_size(GGML_TYPE_TQ2_KV), 1, 1}, {}, 1);
  
      auto get_suffix = [](bool src0_f16, bool src1_f16, bool dst_f16) {
          std::string s;
@@ -940,7 +945,7 @@ index 977aff62d..1fb3069b1 100644
 +        case GGML_TYPE_TQ3_0:
 +        case GGML_TYPE_TQ3_2:
 +        case GGML_TYPE_TQ3_3:
-+        case GGML_TYPE_TQ2_0:
++        case GGML_TYPE_TQ2_KV:
              break;
          default:
              return nullptr;
@@ -951,7 +956,7 @@ index 977aff62d..1fb3069b1 100644
 +        case GGML_TYPE_TQ3_0:
 +        case GGML_TYPE_TQ3_2:
 +        case GGML_TYPE_TQ3_3:
-+        case GGML_TYPE_TQ2_0:
++        case GGML_TYPE_TQ2_KV:
              return ctx->device->pipeline_cpy_f32_quant[to];
          default:
              break;
@@ -962,7 +967,7 @@ index 977aff62d..1fb3069b1 100644
 +        case GGML_TYPE_TQ3_0:
 +        case GGML_TYPE_TQ3_2:
 +        case GGML_TYPE_TQ3_3:
-+        case GGML_TYPE_TQ2_0:
++        case GGML_TYPE_TQ2_KV:
              return ctx->device->pipeline_cpy_quant_f32[src->type];
          default:
              break;
@@ -971,10 +976,10 @@ index 977aff62d..1fb3069b1 100644
      assert(dst->type == GGML_TYPE_F32);
      assert(q->type == GGML_TYPE_F32);
 -    assert(k->type == v->type);
-+    // Mixed KV supported: K=TQ3_0 + V=TQ2_0, V=TQ3_2, or V=TQ3_3
-+    assert(k->type == v->type || (k->type == GGML_TYPE_TQ3_0 && (v->type == GGML_TYPE_TQ2_0 || v->type == GGML_TYPE_TQ3_2 || v->type == GGML_TYPE_TQ3_3)));
++    // Mixed KV supported: K=TQ3_0 + V=TQ2_KV, V=TQ3_2, or V=TQ3_3
++    assert(k->type == v->type || (k->type == GGML_TYPE_TQ3_0 && (v->type == GGML_TYPE_TQ2_KV || v->type == GGML_TYPE_TQ3_2 || v->type == GGML_TYPE_TQ3_3)));
 +
-+    const bool mixed_kv = (k->type == GGML_TYPE_TQ3_0 && v->type == GGML_TYPE_TQ2_0);
++    const bool mixed_kv = (k->type == GGML_TYPE_TQ3_0 && v->type == GGML_TYPE_TQ2_KV);
 +    const bool mixed_kv_tq3_2 = (k->type == GGML_TYPE_TQ3_0 && v->type == GGML_TYPE_TQ3_2);
 +    const bool mixed_kv_tq3_3 = (k->type == GGML_TYPE_TQ3_0 && v->type == GGML_TYPE_TQ3_3);
  
@@ -1000,7 +1005,7 @@ index 977aff62d..1fb3069b1 100644
                  // It's straightforward to support different K/V dequant, but would
                  // significantly increase the number of pipelines
 -                if (op->src[1]->type != op->src[2]->type) {
-+                const bool mixed_kv_tq3k_tq2v = (op->src[1]->type == GGML_TYPE_TQ3_0 && op->src[2]->type == GGML_TYPE_TQ2_0);
++                const bool mixed_kv_tq3k_tq2v = (op->src[1]->type == GGML_TYPE_TQ3_0 && op->src[2]->type == GGML_TYPE_TQ2_KV);
 +                const bool mixed_kv_tq3k_tq3_2v = (op->src[1]->type == GGML_TYPE_TQ3_0 && op->src[2]->type == GGML_TYPE_TQ3_2);
 +                if (op->src[1]->type != op->src[2]->type && !mixed_kv_tq3k_tq2v && !mixed_kv_tq3k_tq3_2v) {
                      return false;
@@ -1022,7 +1027,7 @@ index 977aff62d..1fb3069b1 100644
 +                case GGML_TYPE_TQ3_0:
 +                case GGML_TYPE_TQ3_2:
 +                case GGML_TYPE_TQ3_3:
-+                case GGML_TYPE_TQ2_0:
++                case GGML_TYPE_TQ2_KV:
                      // supported in scalar and coopmat2 paths
                      break;
                  // K dequants currently disabled because D dimension is rounded up to 256 and runs inefficiently
@@ -1033,7 +1038,7 @@ index 977aff62d..1fb3069b1 100644
 +                    case GGML_TYPE_TQ3_0:
 +                    case GGML_TYPE_TQ3_2:
 +                    case GGML_TYPE_TQ3_3:
-+                    case GGML_TYPE_TQ2_0:
++                    case GGML_TYPE_TQ2_KV:
                          return true;
                      default:
                          return false;
@@ -1044,7 +1049,7 @@ index 977aff62d..1fb3069b1 100644
 +                    case GGML_TYPE_TQ3_0:
 +                    case GGML_TYPE_TQ3_2:
 +                    case GGML_TYPE_TQ3_3:
-+                    case GGML_TYPE_TQ2_0:
++                    case GGML_TYPE_TQ2_KV:
                          return true;
                      default:
                          break;
@@ -1055,12 +1060,12 @@ index 977aff62d..1fb3069b1 100644
 +                    case GGML_TYPE_TQ3_0:
 +                    case GGML_TYPE_TQ3_2:
 +                    case GGML_TYPE_TQ3_3:
-+                    case GGML_TYPE_TQ2_0:
++                    case GGML_TYPE_TQ2_KV:
                          return true;
                      default:
                          break;
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/copy_to_quant.comp b/ggml/src/ggml-vulkan/vulkan-shaders/copy_to_quant.comp
-index 4ffa45485..2bb4e9a8a 100644
+index 4ffa454..74fcbd8 100644
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/copy_to_quant.comp
 +++ b/ggml/src/ggml-vulkan/vulkan-shaders/copy_to_quant.comp
 @@ -209,6 +209,147 @@ void quantize(uint dst_idx, uint src_idx)
@@ -1126,9 +1131,9 @@ index 4ffa45485..2bb4e9a8a 100644
 +}
 +#endif
 +
-+#if defined(DATA_A_TQ3_2) || defined(DATA_A_TQ2_0)
-+// TQ2_0 / TQ3_2 quantization — MSE-optimized scale via 8-candidate grid search.
-+// Storage/codebook identical to TQ2_0 (10 B/block, 4-level {-d, -d/3, +d/3, +d}),
++#if defined(DATA_A_TQ3_2) || defined(DATA_A_TQ2_KV)
++// TQ2_KV / TQ3_2 quantization — MSE-optimized scale via 8-candidate grid search.
++// Storage/codebook identical to TQ2_KV (10 B/block, 4-level {-d, -d/3, +d/3, +d}),
 +// so VRAM and the decode path are byte-exact; only the chosen per-block scale `d`
 +// differs from plain `amax`. For Gaussian/Laplace-like V activations this cuts
 +// per-block reconstruction MSE by 45-65% vs d=amax (see turboquant study).
@@ -1212,10 +1217,10 @@ index 4ffa45485..2bb4e9a8a 100644
  uint best_index(float x) {
      if (x <= kvalues_iq4nl[0]) return 0;
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs.glsl
-index ede1275cf..ea9176a15 100644
+index ede1275..777f5a1 100644
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs.glsl
 +++ b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs.glsl
-@@ -104,6 +104,122 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+@@ -104,6 +104,116 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
  }
  #endif
  
@@ -1267,24 +1272,22 @@ index ede1275cf..ea9176a15 100644
 +#endif
 +
 +#if defined(DATA_A_TQ3_2)
-+// TQ3_2 uses TQ2_0 block format and 4-level codebook
++// TQ3_2 uses TQ2_KV block format and 4-level codebook
 +vec2 dequantize(uint ib, uint iqs, uint a_offset) {
-+    const float d = float(data_a[a_offset + ib].d);
 +    uint b = uint(data_a[a_offset + ib].qs[iqs >> 2u]);
 +    uint shift = (iqs & 2u) << 1u;
 +    uint idx0 = (b >> shift) & 3u;
 +    uint idx1 = (b >> (shift + 2u)) & 3u;
-+    return (d / 3.0) * vec2(float(int(idx0) * 2 - 3), float(int(idx1) * 2 - 3));
++    return vec2(float(int(idx0) * 2 - 3), float(int(idx1) * 2 - 3)) / 3.0;
 +}
 +vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
-+    const float d = float(data_a[a_offset + ib].d);
 +    uint b = uint(data_a[a_offset + ib].qs[iqs >> 2u]);
 +    uint idx0 =  b        & 3u;
 +    uint idx1 = (b >> 2u) & 3u;
 +    uint idx2 = (b >> 4u) & 3u;
 +    uint idx3 = (b >> 6u) & 3u;
-+    return (d / 3.0) * vec4(float(int(idx0) * 2 - 3), float(int(idx1) * 2 - 3),
-+                            float(int(idx2) * 2 - 3), float(int(idx3) * 2 - 3));
++    return vec4(float(int(idx0) * 2 - 3), float(int(idx1) * 2 - 3),
++                            float(int(idx2) * 2 - 3), float(int(idx3) * 2 - 3)) / 3.0;
 +}
 +#endif
 +
@@ -1293,52 +1296,48 @@ index ede1275cf..ea9176a15 100644
 +// (used only by non-FA code paths like plain dequant). Compute-aware Lloyd-Max
 +// remap + cross-quad filter is applied inside flash_attn_base.glsl.
 +vec2 dequantize(uint ib, uint iqs, uint a_offset) {
-+    const float d = float(data_a[a_offset + ib].d);
 +    uint b = uint(data_a[a_offset + ib].qs[iqs >> 2u]);
 +    uint shift = (iqs & 2u) << 1u;
 +    uint idx0 = (b >> shift) & 3u;
 +    uint idx1 = (b >> (shift + 2u)) & 3u;
-+    return (d / 3.0) * vec2(float(int(idx0) * 2 - 3), float(int(idx1) * 2 - 3));
++    return vec2(float(int(idx0) * 2 - 3), float(int(idx1) * 2 - 3)) / 3.0;
 +}
 +vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
-+    const float d = float(data_a[a_offset + ib].d);
 +    uint b = uint(data_a[a_offset + ib].qs[iqs >> 2u]);
 +    uint idx0 =  b        & 3u;
 +    uint idx1 = (b >> 2u) & 3u;
 +    uint idx2 = (b >> 4u) & 3u;
 +    uint idx3 = (b >> 6u) & 3u;
-+    return (d / 3.0) * vec4(float(int(idx0) * 2 - 3), float(int(idx1) * 2 - 3),
-+                            float(int(idx2) * 2 - 3), float(int(idx3) * 2 - 3));
++    return vec4(float(int(idx0) * 2 - 3), float(int(idx1) * 2 - 3),
++                            float(int(idx2) * 2 - 3), float(int(idx3) * 2 - 3)) / 3.0;
 +}
 +#endif
 +
-+#if defined(DATA_A_TQ2_0)
++#if defined(DATA_A_TQ2_KV)
 +vec2 dequantize(uint ib, uint iqs, uint a_offset) {
-+    const float d = float(data_a[a_offset + ib].d);
 +    // 4 values per byte; iqs is multiple of 2
 +    uint b = uint(data_a[a_offset + ib].qs[iqs >> 2u]);
 +    uint shift = (iqs & 2u) << 1u;  // 0 if iqs%4 < 2, else 4
 +    uint idx0 = (b >> shift) & 3u;
 +    uint idx1 = (b >> (shift + 2u)) & 3u;
-+    return d * vec2(float(int(idx0) - 1), float(int(idx1) - 1));
++    return vec2(float(int(idx0) * 2 - 3), float(int(idx1) * 2 - 3)) / 3.0;
 +}
 +vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
-+    const float d = float(data_a[a_offset + ib].d);
 +    // 4 consecutive values at iqs (multiple of 4) are packed in one byte
 +    uint b = uint(data_a[a_offset + ib].qs[iqs >> 2u]);
 +    uint idx0 =  b        & 3u;
 +    uint idx1 = (b >> 2u) & 3u;
 +    uint idx2 = (b >> 4u) & 3u;
 +    uint idx3 = (b >> 6u) & 3u;
-+    return d * vec4(float(int(idx0) - 1), float(int(idx1) - 1),
-+                    float(int(idx2) - 1), float(int(idx3) - 1));
++    return vec4(float(int(idx0) * 2 - 3), float(int(idx1) * 2 - 3),
++                float(int(idx2) * 2 - 3), float(int(idx3) * 2 - 3)) / 3.0;
 +}
 +#endif
 +
  #if defined(DATA_A_IQ1_S)
  vec2 dequantize(uint ib, uint iqs, uint a_offset) {
      const uint ib32 = iqs / 32;
-@@ -478,6 +594,30 @@ vec2 get_dm(uint ib, uint a_offset) {
+@@ -478,6 +588,30 @@ vec2 get_dm(uint ib, uint a_offset) {
  }
  #endif
  
@@ -1360,7 +1359,7 @@ index ede1275cf..ea9176a15 100644
 +}
 +#endif
 +
-+#if defined(DATA_A_TQ2_0)
++#if defined(DATA_A_TQ2_KV)
 +vec2 get_dm(uint ib, uint a_offset) {
 +    return vec2(float(data_a[a_offset + ib].d), 0.0);
 +}
@@ -1370,7 +1369,7 @@ index ede1275cf..ea9176a15 100644
  vec2 get_dm(uint ib, uint a_offset) {
      return vec2(e8m0_to_fp32(data_a[a_offset + ib].e), 0);
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs_cm2.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs_cm2.glsl
-index 03035f281..467432d63 100644
+index 03035f2..b2f0451 100644
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs_cm2.glsl
 +++ b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs_cm2.glsl
 @@ -25,6 +25,82 @@ float16_t dequantFuncQ1_0(const in decodeBufQ1_0 bl, const in uint blockCoords[2
@@ -1435,11 +1434,11 @@ index 03035f281..467432d63 100644
 +    return float16_t(int(raw) - 1) * d;           // {-1, 0, +1} * d
 +}
 +
-+layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTQ2_0 {
-+   block_tq2_0_packed16 block;
++layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTQ2_KV {
++   block_tq2_kv_packed16 block;
 +};
 +
-+float16_t dequantFuncTQ2_0(const in decodeBufTQ2_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
++float16_t dequantFuncTQ2_KV(const in decodeBufTQ2_KV bl, const in uint blockCoords[2], const in uint coordInBlock[2])
 +{
 +    const float16_t d = bl.block.d;
 +    const uint idx = coordInBlock[1];
@@ -1467,11 +1466,11 @@ index 03035f281..467432d63 100644
  #elif defined(DATA_A_F32)
  #define dequantFuncA dequantFuncF32
  #endif
-diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_tq2_0.comp b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_tq2_0.comp
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_tq2_kv.comp b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_tq2_kv.comp
 new file mode 100644
-index 000000000..5e46c681d
+index 0000000..fd90009
 --- /dev/null
-+++ b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_tq2_0.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_tq2_kv.comp
 @@ -0,0 +1,30 @@
 +#version 450
 +
@@ -1479,7 +1478,7 @@ index 000000000..5e46c681d
 +
 +layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 +
-+layout (binding = 0) readonly buffer A {block_tq2_0 data_a[];};
++layout (binding = 0) readonly buffer A {block_tq2_kv data_a[];};
 +layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
 +
 +void main() {
@@ -1493,7 +1492,7 @@ index 000000000..5e46c681d
 +
 +    const float d = float(data_a[block_idx].d);
 +
-+    // TQ2_0: 4 values packed per byte (2 bits each)
++    // TQ2_KV: 4 values packed per byte (2 bits each)
 +    // value at position v: byte = qs[v/4], bits = 2*(v%4)
 +    const uint byte_idx = val_in_block >> 2u;        // val / 4  (0..7)
 +    const uint bit_shift = (val_in_block & 3u) << 1u; // 0, 2, 4, or 6
@@ -1505,7 +1504,7 @@ index 000000000..5e46c681d
 +}
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_tq3_0.comp b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_tq3_0.comp
 new file mode 100644
-index 000000000..05faf531d
+index 0000000..05faf53
 --- /dev/null
 +++ b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_tq3_0.comp
 @@ -0,0 +1,40 @@
@@ -1551,7 +1550,7 @@ index 000000000..05faf531d
 +}
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_tq3_2.comp b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_tq3_2.comp
 new file mode 100644
-index 000000000..12ee4a4fc
+index 0000000..12ee4a4
 --- /dev/null
 +++ b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_tq3_2.comp
 @@ -0,0 +1,27 @@
@@ -1584,7 +1583,7 @@ index 000000000..12ee4a4fc
 +}
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_tq3_3.comp b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_tq3_3.comp
 new file mode 100644
-index 000000000..fe251c01e
+index 0000000..fe251c0
 --- /dev/null
 +++ b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_tq3_3.comp
 @@ -0,0 +1,30 @@
@@ -1619,7 +1618,7 @@ index 000000000..fe251c01e
 +    data_b[block_idx * 32u + val_in_block] = D_TYPE((d / 3.0) * float(int(idx) * 2 - 3));
 +}
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
-index 11b7dce85..10826abb5 100644
+index 11b7dce..1007865 100644
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
 +++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
 @@ -16,6 +16,11 @@
@@ -1627,7 +1626,7 @@ index 11b7dce85..10826abb5 100644
  #include "flash_attn_base.glsl"
  
 +// Semi-quantized compute is active when TQ types are defined AND not explicitly disabled
-+#if (defined(DATA_A_TQ3_0) || defined(DATA_A_TQ3_2) || defined(DATA_A_TQ3_3) || defined(DATA_A_TQ2_0) || defined(MIXED_KV_TQ3K_TQ2V) || defined(MIXED_KV_TQ3K_TQ3_2V) || defined(MIXED_KV_TQ3K_TQ3_3V)) && !defined(SEMI_QUANT_DISABLE)
++#if (defined(DATA_A_TQ3_0) || defined(DATA_A_TQ3_2) || defined(DATA_A_TQ3_3) || defined(DATA_A_TQ2_KV) || defined(MIXED_KV_TQ3K_TQ2V) || defined(MIXED_KV_TQ3K_TQ3_2V) || defined(MIXED_KV_TQ3K_TQ3_3V)) && !defined(SEMI_QUANT_DISABLE)
 +#define USE_SEMI_QUANT
 +#endif
 +
@@ -1764,10 +1763,10 @@ index 11b7dce85..10826abb5 100644
          }
      }
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
-index b30dee868..3c6ec9da3 100644
+index b30dee8..4f8fd3a 100644
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
 +++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
-@@ -247,6 +247,662 @@ FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
+@@ -247,6 +247,666 @@ FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
  }
  #endif
  
@@ -1865,11 +1864,11 @@ index b30dee868..3c6ec9da3 100644
 +#endif // SEMI_QUANT_DISABLE
 +#endif
 +
-+#if defined(DATA_A_TQ2_0)
++#if defined(DATA_A_TQ2_KV)
 +#define BLOCK_BYTE_SIZE 10
 +
 +#ifdef SEMI_QUANT_DISABLE
-+// A/B mode: classic dequantize4 path for TQ2_0 (same data format, standard compute)
++// A/B mode: classic dequantize4 path for TQ2_KV (same data format, standard compute)
 +FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
 +    FLOAT_TYPE scale;
 +    uint b;
@@ -1891,7 +1890,7 @@ index b30dee868..3c6ec9da3 100644
 +        FLOAT_TYPE(int((b >> 6u) & 3u) * 2 - 3));
 +}
 +#else
-+// Semi-quantized QK dot for TQ2_0: computes dot(Q, K) directly from packed 2-bit indices.
++// Semi-quantized QK dot for TQ2_KV: computes dot(Q, K) directly from packed 2-bit indices.
 +// Uses algebraic centroids {-1, -1/3, +1/3, +1} via (idx*2-3) * scale * 0.333.
 +ACC_TYPE semi_quant_qk_dot(uint ib, uint iqs, uint a_offset, FLOAT_TYPEV4 q) {
 +    FLOAT_TYPE scale = FLOAT_TYPE(k_packed.k_data_packed16[a_offset + ib].d);
@@ -1908,7 +1907,7 @@ index b30dee868..3c6ec9da3 100644
 +    return sv * acc;
 +}
 +
-+// Semi-quantized PV accumulation from packed TQ2_0 data. Each index is extracted,
++// Semi-quantized PV accumulation from packed TQ2_KV data. Each index is extracted,
 +// converted to centroid, scaled by P, and accumulated per-element — no FLOAT_TYPEV4 V vector.
 +void semi_quant_pv_accum(uint ib, uint iqs, uint a_offset, FLOAT_TYPE p_val, inout FLOAT_TYPEV4 out_acc) {
 +    FLOAT_TYPE scale = FLOAT_TYPE(v_packed.v_data_packed16[a_offset + ib].d);
@@ -1926,13 +1925,13 @@ index b30dee868..3c6ec9da3 100644
 +#endif // SEMI_QUANT_DISABLE
 +#endif
 +
-+// Mixed KV: K=TQ3_0 (3-bit, 8 centroids) + V=TQ2_0 (2-bit, 4-level algebraic)
++// Mixed KV: K=TQ3_0 (3-bit, 8 centroids) + V=TQ2_KV (2-bit, 4-level algebraic)
 +#if defined(MIXED_KV_TQ3K_TQ2V)
 +#define K_BLOCK_BYTE_SIZE 14
 +#define V_BLOCK_BYTE_SIZE 10
 +
 +layout (binding = 1) readonly buffer K_PACKED16 {block_tq3_0_packed16 k_data_packed16[];} k_packed;
-+layout (binding = 2) readonly buffer V_PACKED16 {block_tq2_0_packed16 v_data_packed16[];} v_packed;
++layout (binding = 2) readonly buffer V_PACKED16 {block_tq2_kv_packed16 v_data_packed16[];} v_packed;
 +
 +const FLOAT_TYPE tq3_centroids_fa[8] = FLOAT_TYPE[8](
 +    FLOAT_TYPE(-2.1519454), FLOAT_TYPE(-1.3439092), FLOAT_TYPE(-0.7560052), FLOAT_TYPE(-0.2450942),
@@ -1940,7 +1939,7 @@ index b30dee868..3c6ec9da3 100644
 +);
 +
 +#ifdef SEMI_QUANT_DISABLE
-+// A/B mode: classic dequantize4 path for mixed KV (K=TQ3_0, V=TQ2_0)
++// A/B mode: classic dequantize4 path for mixed KV (K=TQ3_0, V=TQ2_KV)
 +FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
 +    if (binding_idx == BINDING_IDX_K) {
 +        // TQ3_0 K dequantization
@@ -1964,7 +1963,7 @@ index b30dee868..3c6ec9da3 100644
 +            tq3_centroids_fa[(bits24 >> (shift + 6u)) & 7u],
 +            tq3_centroids_fa[(bits24 >> (shift + 9u)) & 7u]);
 +    } else {
-+        // TQ2_0 V dequantization
++        // TQ2_KV V dequantization
 +        FLOAT_TYPE scale = FLOAT_TYPE(v_packed.v_data_packed16[a_offset + ib].d);
 +        uint w = uint(v_packed.v_data_packed16[a_offset + ib].qs[iqs >> 3u]);
 +        uint b;
@@ -2003,7 +2002,7 @@ index b30dee868..3c6ec9da3 100644
 +    return k_sc * acc;
 +}
 +
-+// Semi-quantized PV accumulation for mixed KV: TQ2_0 V path.
++// Semi-quantized PV accumulation for mixed KV: TQ2_KV V path.
 +// Fused index-extract → centroid → P*scale multiply → accumulate. No FLOAT_TYPEV4 V vector.
 +void semi_quant_pv_accum(uint ib, uint iqs, uint a_offset, FLOAT_TYPE p_val, inout FLOAT_TYPEV4 out_acc) {
 +    FLOAT_TYPE scale = FLOAT_TYPE(v_packed.v_data_packed16[a_offset + ib].d);
@@ -2020,7 +2019,7 @@ index b30dee868..3c6ec9da3 100644
 +#endif // SEMI_QUANT_DISABLE
 +#endif
 +
-+// Mixed KV: K=TQ3_0 (3-bit, 8 centroids) + V=TQ3_2 (2-bit, TQ2_0-format storage)
++// Mixed KV: K=TQ3_0 (3-bit, 8 centroids) + V=TQ3_2 (2-bit, TQ2_KV-format storage)
 +// TQ3_2 v2 — DATA-DRIVEN per-quad error compensation (Option B from spec):
 +//   * No tuned constants. The correction strength is derived from the actual per-quad bit
 +//     population, which is a direct estimator of per-quad quantization-error magnitude.
@@ -2031,21 +2030,23 @@ index b30dee868..3c6ec9da3 100644
 +//     Compensation: boost the per-quad QK contribution by (1 + 0.02 * n_extreme), which
 +//     scales monotonically with the actual error in this quad. n_extreme is computed from
 +//     the bits, not pre-tuned.
-+//   * V-side: TQ2_0 4-level uniform centroids. Per-quad, count outer levels (|r|=3). Outer
++//   * V-side: TQ2_KV 4-level uniform centroids. Per-quad, count outer levels (|r|=3). Outer
 +//     bins span (-∞,-2/3·amax] and [+2/3·amax,+∞), again absorbing the full tail with the
 +//     largest conditional error. Apply local 3-tap smoothing whose strength is the outer
 +//     fraction: alpha = 0.03125 * n_outer ∈ [0, 0.125]. Quads with no clipped values get
 +//     identity passthrough (alpha=0); quads with full saturation get full smoothing.
-+// Storage, VRAM, and bandwidth IDENTICAL to TQ3_1 (K=TQ3_0 + V=TQ2_0). Compute: ~6 ALU/quad.
++// Storage, VRAM, and bandwidth IDENTICAL to TQ3_1 (K=TQ3_0 + V=TQ2_KV). Compute: ~6 ALU/quad.
 +#if defined(MIXED_KV_TQ3K_TQ3_2V)
 +#define K_BLOCK_BYTE_SIZE 14
 +#define V_BLOCK_BYTE_SIZE 10
 +// Maximum-correction scalars. NOT tuned per model — these are the upper bounds derived from
 +// the relative tail-vs-bulk MSE ratios of the respective quantizers (TQ3_0 8-level Gaussian
-+// LM tail/bulk error ratio ≈ 1.6 → max boost ≈ 8%; TQ2_0 4-level outer-bin variance ≈ 4×
++// LM tail/bulk error ratio ≈ 1.6 → max boost ≈ 8%; TQ2_KV 4-level outer-bin variance ≈ 4×
 +// inner → max alpha ≈ 0.125 to halve outer-bin variance).
-+#define TQ3_2_QK_PER_EXTREME 0.02
-+#define TQ3_2_V_PER_OUTER    0.03125
++// Zero: decode exactly what was stored, which is what test-backend-ops compares with the CPU.
++// The non-zero values once used here were never shown to improve quality.
++#define TQ3_2_QK_PER_EXTREME 0.0
++#define TQ3_2_V_PER_OUTER 0.0
 +
 +layout (binding = 1) readonly buffer K_PACKED16 {block_tq3_0_packed16 k_data_packed16[];} k_packed;
 +layout (binding = 2) readonly buffer V_PACKED16 {block_tq3_2_packed16 v_data_packed16[];} v_packed;
@@ -2080,7 +2081,7 @@ index b30dee868..3c6ec9da3 100644
 +            tq3_centroids_fa[(bits24 >> (shift + 6u)) & 7u],
 +            tq3_centroids_fa[(bits24 >> (shift + 9u)) & 7u]);
 +    } else {
-+        // TQ3_2 V dequantization (TQ2_0 format)
++        // TQ3_2 V dequantization (TQ2_KV format)
 +        FLOAT_TYPE scale = FLOAT_TYPE(v_packed.v_data_packed16[a_offset + ib].d);
 +        uint w = uint(v_packed.v_data_packed16[a_offset + ib].qs[iqs >> 3u]);
 +        uint b;
@@ -2161,7 +2162,7 @@ index b30dee868..3c6ec9da3 100644
 +#endif // SEMI_QUANT_DISABLE
 +#endif
 +
-+// TQ3_2 standalone: both K and V use TQ2_0-format blocks (for -ctk tq3_2 -ctv tq3_2)
++// TQ3_2 standalone: both K and V use TQ2_KV-format blocks (for -ctk tq3_2 -ctv tq3_2)
 +// v2 — DATA-DRIVEN per-quad corrections (parity with the mixed-KV path):
 +//   * K-side is 2-bit algebraic here (no 8-level codebook), so the
 +//     extreme-bin proxy is |r|==3 (matches V-side). Correction:
@@ -2169,11 +2170,13 @@ index b30dee868..3c6ec9da3 100644
 +//   * V-side: alpha = TQ3_2_V_PER_OUTER * n_V_outer (same as mixed path).
 +#if defined(DATA_A_TQ3_2)
 +#define BLOCK_BYTE_SIZE 10
-+#define TQ3_2_QK_PER_OUTER 0.03125
-+#define TQ3_2_V_PER_OUTER  0.03125
++// Zero: decode exactly what was stored, which is what test-backend-ops compares with the CPU.
++// The non-zero values once used here were never shown to improve quality.
++#define TQ3_2_QK_PER_OUTER 0.0
++#define TQ3_2_V_PER_OUTER 0.0
 +
 +#ifdef SEMI_QUANT_DISABLE
-+// A/B mode: classic dequantize4 path for TQ3_2 (identical to TQ2_0)
++// A/B mode: classic dequantize4 path for TQ3_2 (identical to TQ2_KV)
 +FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
 +    FLOAT_TYPE scale;
 +    uint b;
@@ -2195,7 +2198,7 @@ index b30dee868..3c6ec9da3 100644
 +        FLOAT_TYPE(int((b >> 6u) & 3u) * 2 - 3));
 +}
 +#else
-+// Semi-quantized QK dot for TQ3_2 standalone (K uses TQ2_0-format, 4 algebraic centroids).
++// Semi-quantized QK dot for TQ3_2 standalone (K uses TQ2_KV-format, 4 algebraic centroids).
 +// v2: data-driven correction from outer-level count on K side.
 +ACC_TYPE semi_quant_qk_dot(uint ib, uint iqs, uint a_offset, FLOAT_TYPEV4 q) {
 +    FLOAT_TYPE scale = FLOAT_TYPE(k_packed.k_data_packed16[a_offset + ib].d);
@@ -2288,7 +2291,7 @@ index b30dee868..3c6ec9da3 100644
 +#define V_BLOCK_BYTE_SIZE 10
 +
 +layout (binding = 1) readonly buffer K_PACKED16_T33 {block_tq3_0_packed16 k_data_packed16[];} k_packed;
-+layout (binding = 2) readonly buffer V_PACKED16_T33 {block_tq2_0_packed16 v_data_packed16[];} v_packed;
++layout (binding = 2) readonly buffer V_PACKED16_T33 {block_tq2_kv_packed16 v_data_packed16[];} v_packed;
 +
 +const FLOAT_TYPE tq3_centroids_fa_33[8] = FLOAT_TYPE[8](
 +    FLOAT_TYPE(-2.1519454), FLOAT_TYPE(-1.3439092), FLOAT_TYPE(-0.7560052), FLOAT_TYPE(-0.2450942),
@@ -2431,7 +2434,7 @@ index b30dee868..3c6ec9da3 100644
  
  
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/types.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/types.glsl
-index 4239070af..32e38647b 100644
+index 4239070..ab2e3bd 100644
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/types.glsl
 +++ b/ggml/src/ggml-vulkan/vulkan-shaders/types.glsl
 @@ -204,6 +204,89 @@ struct block_q1_0
@@ -2498,34 +2501,34 @@ index 4239070af..32e38647b 100644
 +#define A_TYPE_PACKED16 block_tq3_2_packed16
 +#endif
 +
-+#define QUANT_K_TQ2_0 32
-+#define QUANT_R_TQ2_0 1
++#define QUANT_K_TQ2_KV 32
++#define QUANT_R_TQ2_KV 1
 +
-+struct block_tq2_0
++struct block_tq2_kv
 +{
 +    uint8_t qs[8];    // 32 * 2 bits = 8 bytes (qs before d to match C struct layout)
 +    float16_t d;
 +};
 +
-+struct block_tq2_0_packed16
++struct block_tq2_kv_packed16
 +{
 +    uint16_t qs[4];   // 8 bytes as 4 uint16
 +    float16_t d;
 +};
 +
-+#if defined(DATA_A_TQ2_0)
-+#define QUANT_K QUANT_K_TQ2_0
-+#define QUANT_R QUANT_R_TQ2_0
++#if defined(DATA_A_TQ2_KV)
++#define QUANT_K QUANT_K_TQ2_KV
++#define QUANT_R QUANT_R_TQ2_KV
 +#define QUANT_AUXF 1
-+#define A_TYPE block_tq2_0
-+#define A_TYPE_PACKED16 block_tq2_0_packed16
++#define A_TYPE block_tq2_kv
++#define A_TYPE_PACKED16 block_tq2_kv_packed16
 +#endif
 +
  #define QUANT_K_Q8_1 32
  #define QUANT_R_Q8_1 1
  
 diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
-index 77a55ea81..3f59cbd4d 100644
+index 77a55ea..8fef2f5 100644
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
 +++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
 @@ -67,6 +67,10 @@ const std::vector<std::string> type_names = {
@@ -2535,20 +2538,31 @@ index 77a55ea81..3f59cbd4d 100644
 +    "tq3_0",
 +    "tq3_2",
 +    "tq3_3",
-+    "tq2_0",
++    "tq2_kv",
  };
  
  enum MatMulIdType {
-@@ -647,7 +651,7 @@ void process_shaders() {
+@@ -562,6 +566,10 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
+         if (tname == "bf16") {
+             continue;
+         }
++        // TQ types have no cooperative_matrix2 dequantizers; the backend never asks for these.
++        if (coopmat2 && (tname.rfind("tq3_", 0) == 0 || tname == "tq2_kv")) {
++            continue;
++        }
+ 
+         std::string data_a_key = "DATA_A_" + to_uppercase(tname);
+         // For unaligned, load one at a time for f32/f16, or two at a time for quants
+@@ -647,7 +655,7 @@ void process_shaders() {
                  if (tname == "f16") {
                      string_to_spv("flash_attn_f32_f16_" + tname, "flash_attn_cm2.comp",
                          merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}}), fp16, false, true, f16acc);
 -                } else {
-+                } else if (tname != "tq3_0" && tname != "tq3_2" && tname != "tq3_3" && tname != "tq2_0") {
++                } else if (tname != "tq3_0" && tname != "tq3_2" && tname != "tq3_3" && tname != "tq2_kv") {
                      std::string data_a_key = "DATA_A_" + to_uppercase(tname);
                      string_to_spv("flash_attn_f32_f16_" + tname, "flash_attn_cm2.comp",
                          merge_maps(fa_base_dict, {{data_a_key, "1"}, {"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"DEQUANTFUNC", "dequantFunc"+to_uppercase(tname) }, {"BLOCK_SIZE", "QUANT_K_"+to_uppercase(tname) }}), fp16, false, true, f16acc);
-@@ -658,6 +662,7 @@ void process_shaders() {
+@@ -658,6 +666,7 @@ void process_shaders() {
                      string_to_spv("flash_attn_f32_f16_" + tname, "flash_attn_cm1.comp",
                          merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"COOPMAT", "1"}}), fp16, true, false, f16acc);
                  } else if (tname == "q4_0" || tname == "q4_1" || tname == "q5_0" || tname == "q5_1" || tname == "iq4_nl" || tname == "q8_0" || tname == "f32") {
@@ -2556,19 +2570,19 @@ index 77a55ea81..3f59cbd4d 100644
                      std::string data_a_key = "DATA_A_" + to_uppercase(tname);
                      string_to_spv("flash_attn_f32_f16_" + tname, "flash_attn_cm1.comp",
                          merge_maps(fa_base_dict, {{data_a_key, "1"}, {"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"BLOCK_SIZE", "QUANT_K_"+to_uppercase(tname)}, {"COOPMAT", "1"}}), fp16, true, false, f16acc);
-@@ -668,12 +673,24 @@ void process_shaders() {
+@@ -668,12 +677,24 @@ void process_shaders() {
                  if (tname == "f16") {
                      string_to_spv("flash_attn_f32_f16_" + tname, "flash_attn.comp",
                          merge_maps(fa_base_dict, {{"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}}), fp16, false, false, f16acc);
 -                } else if (tname == "q4_0" || tname == "q4_1" || tname == "q5_0" || tname == "q5_1" || tname == "iq4_nl" || tname == "q8_0" || tname == "f32") {
-+                } else if (tname == "q4_0" || tname == "q4_1" || tname == "q5_0" || tname == "q5_1" || tname == "iq4_nl" || tname == "q8_0" || tname == "f32" || tname == "tq3_0" || tname == "tq3_2" || tname == "tq3_3" || tname == "tq2_0") {
++                } else if (tname == "q4_0" || tname == "q4_1" || tname == "q5_0" || tname == "q5_1" || tname == "iq4_nl" || tname == "q8_0" || tname == "f32" || tname == "tq3_0" || tname == "tq3_2" || tname == "tq3_3" || tname == "tq2_kv") {
                      std::string data_a_key = "DATA_A_" + to_uppercase(tname);
                      string_to_spv("flash_attn_f32_f16_" + tname, "flash_attn.comp",
                          merge_maps(fa_base_dict, {{data_a_key, "1"}, {"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"BLOCK_SIZE", "QUANT_K_"+to_uppercase(tname) }}), fp16, false, false, f16acc);
                  }
              }
 +
-+            // Mixed KV: K=TQ3_0 + V=TQ2_0 (scalar path only)
++            // Mixed KV: K=TQ3_0 + V=TQ2_KV (scalar path only)
 +            string_to_spv("flash_attn_f32_f16_tq3k_tq2v", "flash_attn.comp",
 +                merge_maps(fa_base_dict, {{"MIXED_KV_TQ3K_TQ2V", "1"}, {"Q_TYPE", "float"}, {"D_TYPE", "float"}, {"D_TYPEV4", "vec4"}, {"BLOCK_SIZE", "QUANT_K_TQ3_0"}}), fp16, false, false, f16acc);
 +
@@ -2582,37 +2596,38 @@ index 77a55ea81..3f59cbd4d 100644
          }
      }
  
-@@ -759,13 +776,13 @@ void process_shaders() {
+@@ -759,13 +780,13 @@ void process_shaders() {
      string_to_spv("cpy_transpose_16", "copy_transpose.comp", {{"A_TYPE", "uint16_t"}, {"D_TYPE", "uint16_t"}});
      string_to_spv("cpy_transpose_32", "copy_transpose.comp", {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}});
  
 -    for (std::string t : {"q1_0", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "iq4_nl"}) {
-+    for (std::string t : {"q1_0", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "iq4_nl", "tq3_0", "tq3_2", "tq3_3", "tq2_0"}) {
++    for (std::string t : {"q1_0", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "iq4_nl", "tq3_0", "tq3_2", "tq3_3", "tq2_kv"}) {
          string_to_spv("cpy_f32_" + t, "copy_to_quant.comp", {{"DATA_A_" + to_uppercase(t), "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
          string_to_spv("cpy_f32_" + t + "_rte", "copy_to_quant.comp", {{"DATA_A_" + to_uppercase(t), "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"RTE16", "1"}});
          string_to_spv("cpy_" + t + "_f32", "copy_from_quant.comp", {{"DATA_A_" + to_uppercase(t), "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
      }
  
 -    for (std::string t : {"f32", "f16", "bf16", "q1_0", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "iq4_nl"}) {
-+    for (std::string t : {"f32", "f16", "bf16", "q1_0", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "iq4_nl", "tq3_0", "tq3_2", "tq3_3", "tq2_0"}) {
++    for (std::string t : {"f32", "f16", "bf16", "q1_0", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "iq4_nl", "tq3_0", "tq3_2", "tq3_3", "tq2_kv"}) {
          string_to_spv("set_rows_" + t + "_i32",     "copy_to_quant.comp", {{"SET_ROWS", "1"}, {"DATA_A_" + to_uppercase(t), "1"}, {"B_TYPE", "uint"}, {"B_SIZE", "32"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
          string_to_spv("set_rows_" + t + "_i32_rte", "copy_to_quant.comp", {{"SET_ROWS", "1"}, {"DATA_A_" + to_uppercase(t), "1"}, {"B_TYPE", "uint"}, {"B_SIZE", "32"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"RTE16", "1"}});
          string_to_spv("set_rows_" + t + "_i64",     "copy_to_quant.comp", {{"SET_ROWS", "1"}, {"DATA_A_" + to_uppercase(t), "1"}, {"B_TYPE", "uvec2"}, {"B_SIZE", "64"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
 diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
-index 0142498d9..66230b915 100644
+index 0142498..20c6bc9 100644
 --- a/ggml/src/ggml.c
 +++ b/ggml/src/ggml.c
-@@ -888,12 +888,39 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
-     },
-     [GGML_TYPE_TQ2_0] = {
-         .type_name                = "tq2_0",
--        .blck_size                = QK_K,
-+        .blck_size                = QK_TQ2_0,
-         .type_size                = sizeof(block_tq2_0),
-         .is_quantized             = true,
+@@ -894,6 +894,41 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
          .to_float                 = (ggml_to_float_t) dequantize_row_tq2_0,
          .from_float_ref           = (ggml_from_float_t) quantize_row_tq2_0_ref,
      },
++    [GGML_TYPE_TQ2_KV] = {
++        .type_name                = "tq2_kv",
++        .blck_size                = QK_TQ2_KV,
++        .type_size                = sizeof(block_tq2_kv),
++        .is_quantized             = true,
++        .to_float                 = (ggml_to_float_t) dequantize_row_tq2_kv,
++        .from_float_ref           = (ggml_from_float_t) quantize_row_tq2_kv_ref,
++    },
 +    [GGML_TYPE_TQ3_0] = {
 +        .type_name                = "tq3_0",
 +        .blck_size                = QK_TQ3_0,
@@ -2643,11 +2658,37 @@ index 0142498d9..66230b915 100644
      [36] = { // GGML_TYPE_IQ4_NL_4_4
          .type_name                = "TYPE_IQ4_NL_4_4 REMOVED, use IQ4_NL with runtime repacking",
          .blck_size                = 0,
-@@ -7676,6 +7703,7 @@ size_t ggml_quantize_chunk(
+@@ -7676,6 +7711,9 @@ size_t ggml_quantize_chunk(
          case GGML_TYPE_Q6_K:    result = quantize_q6_K(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
          case GGML_TYPE_TQ1_0:   result = quantize_tq1_0(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
          case GGML_TYPE_TQ2_0:   result = quantize_tq2_0(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
++        case GGML_TYPE_TQ2_KV:  result = quantize_tq2_kv(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
 +        case GGML_TYPE_TQ3_0:   result = quantize_tq3_0(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
++        case GGML_TYPE_TQ3_2:   result = quantize_tq3_2(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
          case GGML_TYPE_IQ2_XXS: result = quantize_iq2_xxs(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
          case GGML_TYPE_IQ2_XS:  result = quantize_iq2_xs (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
          case GGML_TYPE_IQ3_XXS: result = quantize_iq3_xxs(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index f415589..d655587 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -7260,6 +7260,7 @@ static const ggml_type all_types[] = {
+     GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
+     GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,
+     GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS,
++    GGML_TYPE_TQ3_0, GGML_TYPE_TQ3_2, GGML_TYPE_TQ2_KV,
+ };
+ 
+ static const ggml_type base_types[] = {
+@@ -8580,7 +8581,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+                                             for (int nb : { 1, 3, 32, 75, }) {
+                                                 for (ggml_prec prec : {GGML_PREC_F32, GGML_PREC_DEFAULT}) {
+                                                     if (hsk != 128 && prec == GGML_PREC_DEFAULT) continue;
+-                                                    for (ggml_type type_KV : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
++                                                    for (ggml_type type_KV : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0,
++                                                                             GGML_TYPE_TQ3_0, GGML_TYPE_TQ3_2, GGML_TYPE_TQ2_KV}) {
++                                                        // the TurboQuant blocks hold 32 values
++                                                        if (ggml_blck_size(type_KV) > 1 && (hsk % ggml_blck_size(type_KV) || hsv % ggml_blck_size(type_KV))) continue;
+                                                         if (type_KV != GGML_TYPE_F16 && hsk != 64 && hsk != 72) continue;
+                                                         test_cases.emplace_back(new test_flash_attn_ext(
+                                                                     hsk, hsv, nh, {nr2, nr3}, kv, nb, mask, sinks, max_bias, logit_softcap, prec, type_KV));

@@ -112,6 +112,11 @@ void quantize_row_tq2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, 
     quantize_row_tq2_0_ref(x, y, k);
 }
 
+void quantize_row_tq2_kv(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+    assert(k % QK_TQ2_KV == 0);
+    quantize_row_tq2_kv_ref(x, vy, k);
+}
+
 // ====================== TurboQuant-Lite 3-bit
 
 void quantize_row_tq3_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
@@ -120,7 +125,7 @@ void quantize_row_tq3_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, 
     quantize_row_tq3_0_ref(x, y, k);
 }
 
-// TQ3_2: same block format as TQ2_0 — enhanced decode in FA shader
+// TQ3_2: same block format as TQ2_KV — enhanced decode in FA shader
 void quantize_row_tq3_2(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
     assert(k % QK_TQ3_2 == 0);
     block_tq3_2 * GGML_RESTRICT y = vy;
@@ -580,9 +585,33 @@ void ggml_vec_dot_tq3_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, 
     *s = sumf;
 }
 
-// TQ3_2: same dot product as TQ2_0 (difference is FA shader enhanced V decode)
-void ggml_vec_dot_tq3_2_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
-    ggml_vec_dot_tq2_0_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
+// 2-bit, 32-value blocks (TQ2_KV, TQ3_2, TQ3_3) against q8_0: four levels, -d, -d/3, +d/3, +d
+void ggml_vec_dot_tq3_2_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_TQ3_2 == 0);
+    assert(QK_TQ3_2 == QK8_0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_tq3_2 * GGML_RESTRICT x = vx;
+    const block_q8_0  * GGML_RESTRICT y = vy;
+
+    float sumf = 0.0f;
+
+    for (int ib = 0; ib < n / QK_TQ3_2; ++ib) {
+        int sumi = 0;
+        for (int b = 0; b < QK_TQ3_2 / 4; ++b) {
+            for (int j = 0; j < 4; ++j) {
+                const int q = (x[ib].qs[b] >> (2 * j)) & 3;
+                sumi += (2 * q - 3) * y[ib].qs[4 * b + j];
+            }
+        }
+        sumf += (float) sumi * (GGML_CPU_FP16_TO_FP32(x[ib].d) / 3.0f) * GGML_CPU_FP16_TO_FP32(y[ib].d);
+    }
+
+    *s = sumf;
 }
 
 void ggml_vec_dot_q2_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {

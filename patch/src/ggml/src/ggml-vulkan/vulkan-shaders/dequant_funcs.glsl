@@ -152,24 +152,22 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 #endif
 
 #if defined(DATA_A_TQ3_2)
-// TQ3_2 uses TQ2_0 block format and 4-level codebook
+// TQ3_2 uses TQ2_KV block format and 4-level codebook
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
-    const float d = float(data_a[a_offset + ib].d);
     uint b = uint(data_a[a_offset + ib].qs[iqs >> 2u]);
     uint shift = (iqs & 2u) << 1u;
     uint idx0 = (b >> shift) & 3u;
     uint idx1 = (b >> (shift + 2u)) & 3u;
-    return (d / 3.0) * vec2(float(int(idx0) * 2 - 3), float(int(idx1) * 2 - 3));
+    return vec2(float(int(idx0) * 2 - 3), float(int(idx1) * 2 - 3)) / 3.0;
 }
 vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
-    const float d = float(data_a[a_offset + ib].d);
     uint b = uint(data_a[a_offset + ib].qs[iqs >> 2u]);
     uint idx0 =  b        & 3u;
     uint idx1 = (b >> 2u) & 3u;
     uint idx2 = (b >> 4u) & 3u;
     uint idx3 = (b >> 6u) & 3u;
-    return (d / 3.0) * vec4(float(int(idx0) * 2 - 3), float(int(idx1) * 2 - 3),
-                            float(int(idx2) * 2 - 3), float(int(idx3) * 2 - 3));
+    return vec4(float(int(idx0) * 2 - 3), float(int(idx1) * 2 - 3),
+                            float(int(idx2) * 2 - 3), float(int(idx3) * 2 - 3)) / 3.0;
 }
 #endif
 
@@ -178,45 +176,41 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 // (used only by non-FA code paths like plain dequant). Compute-aware Lloyd-Max
 // remap + cross-quad filter is applied inside flash_attn_base.glsl.
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
-    const float d = float(data_a[a_offset + ib].d);
     uint b = uint(data_a[a_offset + ib].qs[iqs >> 2u]);
     uint shift = (iqs & 2u) << 1u;
     uint idx0 = (b >> shift) & 3u;
     uint idx1 = (b >> (shift + 2u)) & 3u;
-    return (d / 3.0) * vec2(float(int(idx0) * 2 - 3), float(int(idx1) * 2 - 3));
+    return vec2(float(int(idx0) * 2 - 3), float(int(idx1) * 2 - 3)) / 3.0;
 }
 vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
-    const float d = float(data_a[a_offset + ib].d);
     uint b = uint(data_a[a_offset + ib].qs[iqs >> 2u]);
     uint idx0 =  b        & 3u;
     uint idx1 = (b >> 2u) & 3u;
     uint idx2 = (b >> 4u) & 3u;
     uint idx3 = (b >> 6u) & 3u;
-    return (d / 3.0) * vec4(float(int(idx0) * 2 - 3), float(int(idx1) * 2 - 3),
-                            float(int(idx2) * 2 - 3), float(int(idx3) * 2 - 3));
+    return vec4(float(int(idx0) * 2 - 3), float(int(idx1) * 2 - 3),
+                            float(int(idx2) * 2 - 3), float(int(idx3) * 2 - 3)) / 3.0;
 }
 #endif
 
-#if defined(DATA_A_TQ2_0)
+#if defined(DATA_A_TQ2_KV)
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
-    const float d = float(data_a[a_offset + ib].d);
     // 4 values per byte; iqs is multiple of 2
     uint b = uint(data_a[a_offset + ib].qs[iqs >> 2u]);
     uint shift = (iqs & 2u) << 1u;  // 0 if iqs%4 < 2, else 4
     uint idx0 = (b >> shift) & 3u;
     uint idx1 = (b >> (shift + 2u)) & 3u;
-    return d * vec2(float(int(idx0) - 1), float(int(idx1) - 1));
+    return vec2(float(int(idx0) * 2 - 3), float(int(idx1) * 2 - 3)) / 3.0;
 }
 vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
-    const float d = float(data_a[a_offset + ib].d);
     // 4 consecutive values at iqs (multiple of 4) are packed in one byte
     uint b = uint(data_a[a_offset + ib].qs[iqs >> 2u]);
     uint idx0 =  b        & 3u;
     uint idx1 = (b >> 2u) & 3u;
     uint idx2 = (b >> 4u) & 3u;
     uint idx3 = (b >> 6u) & 3u;
-    return d * vec4(float(int(idx0) - 1), float(int(idx1) - 1),
-                    float(int(idx2) - 1), float(int(idx3) - 1));
+    return vec4(float(int(idx0) * 2 - 3), float(int(idx1) * 2 - 3),
+                float(int(idx2) * 2 - 3), float(int(idx3) * 2 - 3)) / 3.0;
 }
 #endif
 
@@ -612,7 +606,7 @@ vec2 get_dm(uint ib, uint a_offset) {
 }
 #endif
 
-#if defined(DATA_A_TQ2_0)
+#if defined(DATA_A_TQ2_KV)
 vec2 get_dm(uint ib, uint a_offset) {
     return vec2(float(data_a[a_offset + ib].d), 0.0);
 }

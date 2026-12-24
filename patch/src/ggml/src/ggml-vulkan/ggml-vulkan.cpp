@@ -842,7 +842,7 @@ struct vk_device_struct {
 
     std::map<vk_fa_pipeline_state, vk_pipeline> pipeline_flash_attn_f32_f16[GGML_TYPE_COUNT];
 
-    // Mixed KV: K=TQ3_0 + V=TQ2_0
+    // Mixed KV: K=TQ3_0 + V=TQ2_KV
     std::map<vk_fa_pipeline_state, vk_pipeline> pipeline_flash_attn_tq3k_tq2v;
 
     // Mixed KV: K=TQ3_0 + V=TQ3_2 (enhanced V decode with recency window)
@@ -2918,7 +2918,7 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     // AMD RDNA: use a wider KV tile for ternary types at large context to amortize dequant overhead.
     // shmem_staging is already enabled for RDNA non-GCN; the fallback below auto-disables it if Bc is too large.
     if (device->vendor_id == VK_VENDOR_ID_AMD && device->architecture != AMD_GCN &&
-        (kv_type == GGML_TYPE_TQ3_0 || kv_type == GGML_TYPE_TQ3_2 || kv_type == GGML_TYPE_TQ3_3 || kv_type == GGML_TYPE_TQ2_0) && n_kv >= 32768) {
+        (kv_type == GGML_TYPE_TQ3_0 || kv_type == GGML_TYPE_TQ3_2 || kv_type == GGML_TYPE_TQ3_3 || kv_type == GGML_TYPE_TQ2_KV) && n_kv >= 32768) {
         if (n_rows == 1) {
             result.block_cols = 128;   // 64 → 128
         } else if (!(D & 8)) {
@@ -2936,7 +2936,7 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
 
     // TQ types use semi-quantized compute — kvsh[] staging is compile-time excluded in the shader,
     // so allocating the shared memory would be pure waste that reduces occupancy.
-    if (kv_type == GGML_TYPE_TQ3_0 || kv_type == GGML_TYPE_TQ3_2 || kv_type == GGML_TYPE_TQ3_3 || kv_type == GGML_TYPE_TQ2_0) {
+    if (kv_type == GGML_TYPE_TQ3_0 || kv_type == GGML_TYPE_TQ3_2 || kv_type == GGML_TYPE_TQ3_3 || kv_type == GGML_TYPE_TQ2_KV) {
         result.shmem_staging = 0;
     }
 
@@ -3043,7 +3043,7 @@ static vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_
     }
 
     // TQ types: semi-quantized compute only implemented in FA_SCALAR path
-    if ((kv_type == GGML_TYPE_TQ3_0 || kv_type == GGML_TYPE_TQ3_2 || kv_type == GGML_TYPE_TQ3_3 || kv_type == GGML_TYPE_TQ2_0) && path != FA_SCALAR) {
+    if ((kv_type == GGML_TYPE_TQ3_0 || kv_type == GGML_TYPE_TQ3_2 || kv_type == GGML_TYPE_TQ3_3 || kv_type == GGML_TYPE_TQ2_KV) && path != FA_SCALAR) {
         path = FA_SCALAR;
     }
 
@@ -3497,7 +3497,7 @@ static void ggml_vk_load_shaders(vk_device& device) {
         CREATE_FA(GGML_TYPE_TQ3_0, tq3_0, FA_SCALAR, )
         CREATE_FA(GGML_TYPE_TQ3_2, tq3_2, FA_SCALAR, )
         CREATE_FA(GGML_TYPE_TQ3_3, tq3_3, FA_SCALAR, )
-        CREATE_FA(GGML_TYPE_TQ2_0, tq2_0, FA_SCALAR, )
+        CREATE_FA(GGML_TYPE_TQ2_KV, tq2_kv, FA_SCALAR, )
     } else {
         CREATE_FA(GGML_TYPE_F32, f32, FA_SCALAR, _fp32)
         CREATE_FA(GGML_TYPE_F16, f16, FA_SCALAR, _fp32)
@@ -3510,7 +3510,7 @@ static void ggml_vk_load_shaders(vk_device& device) {
         CREATE_FA(GGML_TYPE_TQ3_0, tq3_0, FA_SCALAR, _fp32)
         CREATE_FA(GGML_TYPE_TQ3_2, tq3_2, FA_SCALAR, _fp32)
         CREATE_FA(GGML_TYPE_TQ3_3, tq3_3, FA_SCALAR, _fp32)
-        CREATE_FA(GGML_TYPE_TQ2_0, tq2_0, FA_SCALAR, _fp32)
+        CREATE_FA(GGML_TYPE_TQ2_KV, tq2_kv, FA_SCALAR, _fp32)
     }
 #if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
     if (device->coopmat1_fa_support) {
@@ -3540,7 +3540,7 @@ static void ggml_vk_load_shaders(vk_device& device) {
 #endif
 #undef CREATE_FA
 
-    // Mixed KV: K=TQ3_0 + V=TQ2_0 (scalar path only)
+    // Mixed KV: K=TQ3_0 + V=TQ2_KV (scalar path only)
     for (auto &fa : device->pipeline_flash_attn_tq3k_tq2v) {
         FaCodePath path = fa.first.path;
         uint32_t Br = fa.first.Br;
@@ -4347,7 +4347,7 @@ static void ggml_vk_load_shaders(vk_device& device) {
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_MXFP4],   "dequant_mxfp4",   dequant_mxfp4_len,   dequant_mxfp4_data,   "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_TQ3_0],   "dequant_tq3_0",   dequant_tq3_0_len,   dequant_tq3_0_data,   "main", 2, 5 * sizeof(uint32_t), {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_TQ3_2],   "dequant_tq3_2",   dequant_tq3_2_len,   dequant_tq3_2_data,   "main", 2, 5 * sizeof(uint32_t), {256, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_TQ2_0],   "dequant_tq2_0",   dequant_tq2_0_len,   dequant_tq2_0_data,   "main", 2, 5 * sizeof(uint32_t), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_TQ2_KV],   "dequant_tq2_kv",   dequant_tq2_kv_len,   dequant_tq2_kv_data,   "main", 2, 5 * sizeof(uint32_t), {256, 1, 1}, {}, 1);
 
     // get_rows
     ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_F32 ], "get_rows_f32",  get_rows_f32_len,  get_rows_f32_data,  "main", 3, sizeof(vk_op_binary_push_constants), { 512, 1, 1}, {}, 1);
@@ -4376,7 +4376,7 @@ static void ggml_vk_load_shaders(vk_device& device) {
     ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_MXFP4],   "get_rows_mxfp4",   get_rows_mxfp4_len,   get_rows_mxfp4_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_TQ3_0],   "get_rows_tq3_0",   get_rows_tq3_0_len,   get_rows_tq3_0_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_TQ3_2],   "get_rows_tq3_2",   get_rows_tq3_2_len,   get_rows_tq3_2_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_TQ2_0],   "get_rows_tq2_0",   get_rows_tq2_0_len,   get_rows_tq2_0_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_TQ2_KV],   "get_rows_tq2_kv",   get_rows_tq2_kv_len,   get_rows_tq2_kv_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_I32],     "get_rows_i32",     get_rows_i32_len,     get_rows_i32_data,     "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_F32 ], "get_rows_f32_f32",  get_rows_f32_f32_len,  get_rows_f32_f32_data,  "main", 3, sizeof(vk_op_binary_push_constants), { 512, 1, 1}, {}, 1);
@@ -4405,7 +4405,7 @@ static void ggml_vk_load_shaders(vk_device& device) {
     ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_MXFP4],   "get_rows_mxfp4_f32",   get_rows_mxfp4_f32_len,   get_rows_mxfp4_f32_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_TQ3_0],   "get_rows_tq3_0_f32",   get_rows_tq3_0_f32_len,   get_rows_tq3_0_f32_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_TQ3_2],   "get_rows_tq3_2_f32",   get_rows_tq3_2_f32_len,   get_rows_tq3_2_f32_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_TQ2_0],   "get_rows_tq2_0_f32",   get_rows_tq2_0_f32_len,   get_rows_tq2_0_f32_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_TQ2_KV],   "get_rows_tq2_kv_f32",   get_rows_tq2_kv_f32_len,   get_rows_tq2_kv_f32_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_matmul_split_k_reduce, "split_k_reduce", split_k_reduce_len, split_k_reduce_data, "main", 2, 2 * sizeof(uint32_t), {256 * 4, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_flash_attn_split_k_reduce, "fa_split_k_reduce", fa_split_k_reduce_len, fa_split_k_reduce_data, "main", 3, sizeof(vk_op_flash_attn_split_k_reduce_push_constants), {1, device->subgroup_size, 1}, {device->subgroup_size}, 1, true);
@@ -4476,7 +4476,7 @@ static void ggml_vk_load_shaders(vk_device& device) {
         ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_IQ4_NL], "cpy_f32_iq4_nl", cpy_f32_iq4_nl_rte_len, cpy_f32_iq4_nl_rte_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
         ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_TQ3_0], "cpy_f32_tq3_0", cpy_f32_tq3_0_rte_len, cpy_f32_tq3_0_rte_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
         ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_TQ3_2], "cpy_f32_tq3_2", cpy_f32_tq3_2_rte_len, cpy_f32_tq3_2_rte_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
-        ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_TQ2_0], "cpy_f32_tq2_0", cpy_f32_tq2_0_rte_len, cpy_f32_tq2_0_rte_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_TQ2_KV], "cpy_f32_tq2_kv", cpy_f32_tq2_kv_rte_len, cpy_f32_tq2_kv_rte_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
     } else {
         ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_Q1_0], "cpy_f32_q1_0", cpy_f32_q1_0_len, cpy_f32_q1_0_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
         ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_Q4_0], "cpy_f32_q4_0", cpy_f32_q4_0_len, cpy_f32_q4_0_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
@@ -4488,7 +4488,7 @@ static void ggml_vk_load_shaders(vk_device& device) {
         ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_TQ3_0], "cpy_f32_tq3_0", cpy_f32_tq3_0_len, cpy_f32_tq3_0_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
         ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_TQ3_2], "cpy_f32_tq3_2", cpy_f32_tq3_2_len, cpy_f32_tq3_2_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
         ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_TQ3_3], "cpy_f32_tq3_3", cpy_f32_tq3_3_len, cpy_f32_tq3_3_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
-        ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_TQ2_0], "cpy_f32_tq2_0", cpy_f32_tq2_0_len, cpy_f32_tq2_0_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_quant[GGML_TYPE_TQ2_KV], "cpy_f32_tq2_kv", cpy_f32_tq2_kv_len, cpy_f32_tq2_kv_data, "main", 2, sizeof(vk_op_unary_push_constants), {32, 1, 1}, {}, 1);
     }
 
 #define SET_ROWS(itype, rte) \
@@ -4505,7 +4505,7 @@ static void ggml_vk_load_shaders(vk_device& device) {
         ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [GGML_TYPE_TQ3_0], "set_rows_tq3_0" #itype, set_rows_tq3_0 ## itype ## rte ## _len, set_rows_tq3_0 ## itype ## rte ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
         ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [GGML_TYPE_TQ3_2], "set_rows_tq3_2" #itype, set_rows_tq3_2 ## itype ## rte ## _len, set_rows_tq3_2 ## itype ## rte ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
         ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [GGML_TYPE_TQ3_3], "set_rows_tq3_3" #itype, set_rows_tq3_3 ## itype ## rte ## _len, set_rows_tq3_3 ## itype ## rte ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true); \
-        ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [GGML_TYPE_TQ2_0], "set_rows_tq2_0" #itype, set_rows_tq2_0 ## itype ## rte ## _len, set_rows_tq2_0 ## itype ## rte ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_set_rows ## itype [GGML_TYPE_TQ2_KV], "set_rows_tq2_kv" #itype, set_rows_tq2_kv ## itype ## rte ## _len, set_rows_tq2_kv ## itype ## rte ## _data, "main", 3, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {1}, 1, true);
 
     if (device->float_controls_rte_fp16) {
         SET_ROWS(_i32, _rte)
@@ -4527,7 +4527,7 @@ static void ggml_vk_load_shaders(vk_device& device) {
     ggml_vk_create_pipeline(device, device->pipeline_cpy_quant_f32[GGML_TYPE_TQ3_0], "cpy_tq3_0_f32", cpy_tq3_0_f32_len, cpy_tq3_0_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {(uint32_t)ggml_blck_size(GGML_TYPE_TQ3_0), 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cpy_quant_f32[GGML_TYPE_TQ3_2], "cpy_tq3_2_f32", cpy_tq3_2_f32_len, cpy_tq3_2_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {(uint32_t)ggml_blck_size(GGML_TYPE_TQ3_2), 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cpy_quant_f32[GGML_TYPE_TQ3_3], "cpy_tq3_3_f32", cpy_tq3_3_f32_len, cpy_tq3_3_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {(uint32_t)ggml_blck_size(GGML_TYPE_TQ3_3), 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_cpy_quant_f32[GGML_TYPE_TQ2_0], "cpy_tq2_0_f32", cpy_tq2_0_f32_len, cpy_tq2_0_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {(uint32_t)ggml_blck_size(GGML_TYPE_TQ2_0), 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_cpy_quant_f32[GGML_TYPE_TQ2_KV], "cpy_tq2_kv_f32", cpy_tq2_kv_f32_len, cpy_tq2_kv_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {(uint32_t)ggml_blck_size(GGML_TYPE_TQ2_KV), 1, 1}, {}, 1);
 
     auto get_suffix = [](bool src0_f16, bool src1_f16, bool dst_f16) {
         std::string s;
@@ -6222,7 +6222,7 @@ static vk_pipeline ggml_vk_get_to_fp16(ggml_backend_vk_context * ctx, ggml_type 
         case GGML_TYPE_TQ3_0:
         case GGML_TYPE_TQ3_2:
         case GGML_TYPE_TQ3_3:
-        case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_TQ2_KV:
             break;
         default:
             return nullptr;
@@ -7458,7 +7458,7 @@ static vk_pipeline ggml_vk_get_cpy_pipeline(ggml_backend_vk_context * ctx, const
         case GGML_TYPE_TQ3_0:
         case GGML_TYPE_TQ3_2:
         case GGML_TYPE_TQ3_3:
-        case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_TQ2_KV:
             return ctx->device->pipeline_cpy_f32_quant[to];
         default:
             break;
@@ -7477,7 +7477,7 @@ static vk_pipeline ggml_vk_get_cpy_pipeline(ggml_backend_vk_context * ctx, const
         case GGML_TYPE_TQ3_0:
         case GGML_TYPE_TQ3_2:
         case GGML_TYPE_TQ3_3:
-        case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_TQ2_KV:
             return ctx->device->pipeline_cpy_quant_f32[src->type];
         default:
             break;
@@ -9069,10 +9069,10 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
 
     assert(dst->type == GGML_TYPE_F32);
     assert(q->type == GGML_TYPE_F32);
-    // Mixed KV supported: K=TQ3_0 + V=TQ2_0, V=TQ3_2, or V=TQ3_3
-    assert(k->type == v->type || (k->type == GGML_TYPE_TQ3_0 && (v->type == GGML_TYPE_TQ2_0 || v->type == GGML_TYPE_TQ3_2 || v->type == GGML_TYPE_TQ3_3)));
+    // Mixed KV supported: K=TQ3_0 + V=TQ2_KV, V=TQ3_2, or V=TQ3_3
+    assert(k->type == v->type || (k->type == GGML_TYPE_TQ3_0 && (v->type == GGML_TYPE_TQ2_KV || v->type == GGML_TYPE_TQ3_2 || v->type == GGML_TYPE_TQ3_3)));
 
-    const bool mixed_kv = (k->type == GGML_TYPE_TQ3_0 && v->type == GGML_TYPE_TQ2_0);
+    const bool mixed_kv = (k->type == GGML_TYPE_TQ3_0 && v->type == GGML_TYPE_TQ2_KV);
     const bool mixed_kv_tq3_2 = (k->type == GGML_TYPE_TQ3_0 && v->type == GGML_TYPE_TQ3_2);
     const bool mixed_kv_tq3_3 = (k->type == GGML_TYPE_TQ3_0 && v->type == GGML_TYPE_TQ3_3);
 
@@ -15546,7 +15546,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 }
                 // It's straightforward to support different K/V dequant, but would
                 // significantly increase the number of pipelines
-                const bool mixed_kv_tq3k_tq2v = (op->src[1]->type == GGML_TYPE_TQ3_0 && op->src[2]->type == GGML_TYPE_TQ2_0);
+                const bool mixed_kv_tq3k_tq2v = (op->src[1]->type == GGML_TYPE_TQ3_0 && op->src[2]->type == GGML_TYPE_TQ2_KV);
                 const bool mixed_kv_tq3k_tq3_2v = (op->src[1]->type == GGML_TYPE_TQ3_0 && op->src[2]->type == GGML_TYPE_TQ3_2);
                 if (op->src[1]->type != op->src[2]->type && !mixed_kv_tq3k_tq2v && !mixed_kv_tq3k_tq3_2v) {
                     return false;
@@ -15570,7 +15570,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 case GGML_TYPE_TQ3_0:
                 case GGML_TYPE_TQ3_2:
                 case GGML_TYPE_TQ3_3:
-                case GGML_TYPE_TQ2_0:
+                case GGML_TYPE_TQ2_KV:
                     // supported in scalar and coopmat2 paths
                     break;
                 // K dequants currently disabled because D dimension is rounded up to 256 and runs inefficiently
@@ -15646,7 +15646,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     case GGML_TYPE_TQ3_0:
                     case GGML_TYPE_TQ3_2:
                     case GGML_TYPE_TQ3_3:
-                    case GGML_TYPE_TQ2_0:
+                    case GGML_TYPE_TQ2_KV:
                         return true;
                     default:
                         return false;
@@ -15674,7 +15674,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     case GGML_TYPE_TQ3_0:
                     case GGML_TYPE_TQ3_2:
                     case GGML_TYPE_TQ3_3:
-                    case GGML_TYPE_TQ2_0:
+                    case GGML_TYPE_TQ2_KV:
                         return true;
                     default:
                         break;
@@ -15693,7 +15693,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     case GGML_TYPE_TQ3_0:
                     case GGML_TYPE_TQ3_2:
                     case GGML_TYPE_TQ3_3:
-                    case GGML_TYPE_TQ2_0:
+                    case GGML_TYPE_TQ2_KV:
                         return true;
                     default:
                         break;

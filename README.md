@@ -11,8 +11,10 @@ It was built as a patch on top of [`llama.cpp`](https://github.com/ggml-org/llam
 ## Build
 
 The patch applies to [`llama.cpp`](https://github.com/ggml-org/llama.cpp) tag `b8778`
-(commit `aa00911`). It was compiled on Linux (`llama-server` with `GGML_VULKAN=ON`); this check
-did not run a model.
+(commit `aa00911`). CI applies it, builds, and runs
+`test-backend-ops` on the TQ types, comparing the Vulkan shaders with the CPU code on a software Vulkan
+device (729 of 729 cases pass). That checks the arithmetic, not the quality of a model, and no model
+was run since these changes. Select the types with `-ctk` / `-ctv`: `tq3_0`, `tq3_2` or `tq2_kv`.
 
 ```bash
 git clone https://github.com/ggml-org/llama.cpp
@@ -27,10 +29,13 @@ cmake --build build --config Release --target llama-server
 
 - **Not the full TurboQuant of the paper:** the random rotation applied before quantizing is
   missing.
-- **2-bit scale:** `tq2_0` now picks its scale by searching 8 candidates (relative error on Gaussian data
-  0.107, was 0.206). The benchmark numbers above were recorded before this change.
-- **Breaks ternary models:** the patch reuses ggml's `TQ2_0` type, so BitNet-style models that rely
-  on the upstream meaning of that type will not load correctly with it.
+- **Own 2-bit type:** the KV-cache format is `tq2_kv`; ggml's ternary `TQ2_0` is left as upstream has it.
+  The recorded benchmarks below call it `tq2_0`.
+- **The benchmarks predate fixes** found by `test-backend-ops`: copying a 2-bit cache out to f32 applied the
+  scale twice, `tq2_kv` was decoded there with the old three-level table, `tq3_2` could not be quantized
+  through `ggml_quantize_chunk`, and its CPU attention used a routine for another block size. The 2-bit
+  scale is now searched over 8 candidates, and the `tq3_2` attention "corrections" are off, so it decodes
+  exactly what was stored. None of this was re-benchmarked.
 - **No quality measurement:** no perplexity or benchmark score was recorded.
 
 ---
@@ -51,7 +56,9 @@ Theoretical storage per token per head (`d = 256`, K + V combined), calculated d
 | **TQ3_2** | `tq3_0` | `tq3_2` | `192` | `5.3×` |
 | **TQ2_0** | `tq2_0` | `tq2_0` | `160` | `6.4×` |
 
-> **Note on `TQ3_2`:** `TQ3_2` uses the same 10 B / 32-value V-cache storage layout as `TQ2_0` (paired with `TQ3_0` keys, so **5.3×** total compression, not 6.4×). It adds experimental per-quad heuristic adjustments in the GLSL shader; their quality effect was not established in a controlled ablation.
+> The `TQ2_0` rows are the run of what is now `tq2_kv`.
+>
+> **Note on `TQ3_2`:** `TQ3_2` uses the same 10 B / 32-value V-cache storage layout as `TQ2_0` (paired with `TQ3_0` keys, so **5.3×** total compression, not 6.4×). The recorded runs had experimental per-quad adjustments in the shader, never shown to improve quality and now off.
 
 ---
 

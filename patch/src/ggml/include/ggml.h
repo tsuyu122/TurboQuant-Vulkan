@@ -432,7 +432,8 @@ extern "C" {
         GGML_TYPE_TQ3_0   = 42, // TurboQuant-Lite 3-bit (Lloyd-Max optimal codebook)
         GGML_TYPE_TQ3_2   = 43, // TurboQuant 3-bit dynamic recency (recent=full, old=reduced)
         GGML_TYPE_TQ3_3   = 44, // TurboQuant 3-bit Lloyd-Max V + cross-quad decorrelation (compute-only)
-        GGML_TYPE_COUNT   = 45,
+        GGML_TYPE_TQ2_KV  = 45, // 2-bit, 32-value blocks, for the KV cache
+        GGML_TYPE_COUNT   = 46,
     };
 
     // precision

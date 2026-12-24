@@ -4,7 +4,7 @@
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
-layout (binding = 0) readonly buffer A {block_tq2_0 data_a[];};
+layout (binding = 0) readonly buffer A {block_tq2_kv data_a[];};
 layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
 
 void main() {
@@ -18,7 +18,7 @@ void main() {
 
     const float d = float(data_a[block_idx].d);
 
-    // TQ2_0: 4 values packed per byte (2 bits each)
+    // TQ2_KV: 4 values packed per byte (2 bits each)
     // value at position v: byte = qs[v/4], bits = 2*(v%4)
     const uint byte_idx = val_in_block >> 2u;        // val / 4  (0..7)
     const uint bit_shift = (val_in_block & 3u) << 1u; // 0, 2, 4, or 6

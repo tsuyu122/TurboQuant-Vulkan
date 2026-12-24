@@ -264,27 +264,27 @@ struct block_tq3_2_packed16
 #define A_TYPE_PACKED16 block_tq3_2_packed16
 #endif
 
-#define QUANT_K_TQ2_0 32
-#define QUANT_R_TQ2_0 1
+#define QUANT_K_TQ2_KV 32
+#define QUANT_R_TQ2_KV 1
 
-struct block_tq2_0
+struct block_tq2_kv
 {
     uint8_t qs[8];    // 32 * 2 bits = 8 bytes (qs before d to match C struct layout)
     float16_t d;
 };
 
-struct block_tq2_0_packed16
+struct block_tq2_kv_packed16
 {
     uint16_t qs[4];   // 8 bytes as 4 uint16
     float16_t d;
 };
 
-#if defined(DATA_A_TQ2_0)
-#define QUANT_K QUANT_K_TQ2_0
-#define QUANT_R QUANT_R_TQ2_0
+#if defined(DATA_A_TQ2_KV)
+#define QUANT_K QUANT_K_TQ2_KV
+#define QUANT_R QUANT_R_TQ2_KV
 #define QUANT_AUXF 1
-#define A_TYPE block_tq2_0
-#define A_TYPE_PACKED16 block_tq2_0_packed16
+#define A_TYPE block_tq2_kv
+#define A_TYPE_PACKED16 block_tq2_kv_packed16
 #endif
 
 #define QUANT_K_Q8_1 32

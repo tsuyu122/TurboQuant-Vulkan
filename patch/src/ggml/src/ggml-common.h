@@ -270,13 +270,20 @@ typedef struct {
 } block_tq1_0;
 static_assert(sizeof(block_tq1_0) == sizeof(ggml_half) + QK_K / 64 + (QK_K - 4 * QK_K / 64) / 5, "wrong tq1_0 block size/padding");
 
-// 2.0625 bpw (block size 32 for better scale precision)
-#define QK_TQ2_0 32
+// 2.0625 bpw
 typedef struct {
-    uint8_t qs[QK_TQ2_0/4]; // 2 bits per element, 32*2=64 bits = 8 bytes
+    uint8_t qs[QK_K/4]; // 2 bits per element
     ggml_half d;
 } block_tq2_0;
-static_assert(sizeof(block_tq2_0) == sizeof(ggml_half) + QK_TQ2_0 / 4, "wrong tq2_0 block size/padding");
+static_assert(sizeof(block_tq2_0) == sizeof(ggml_half) + QK_K / 4, "wrong tq2_0 block size/padding");
+
+// 2.0625 bpw (block size 32 for better scale precision)
+#define QK_TQ2_KV 32
+typedef struct {
+    uint8_t qs[QK_TQ2_KV/4]; // 2 bits per element, 32*2=64 bits = 8 bytes
+    ggml_half d;
+} block_tq2_kv;
+static_assert(sizeof(block_tq2_kv) == sizeof(ggml_half) + QK_TQ2_KV / 4, "wrong tq2_kv block size/padding");
 
 //
 // TurboQuant-Lite quantization (Lloyd-Max optimal codebook)
@@ -290,10 +297,10 @@ typedef struct {
 } block_tq3_0;
 static_assert(sizeof(block_tq3_0) == sizeof(ggml_half) + QK_TQ3_0*3/8, "wrong tq3_0 block size/padding");
 
-// 2.0625 bpw - Enhanced TQ2_0 with recency-aware V decode in flash attention
+// 2.0625 bpw - Enhanced TQ2_KV with recency-aware V decode in flash attention
 #define QK_TQ3_2 32
 typedef struct {
-    uint8_t qs[QK_TQ3_2/4]; // 2 bits per element, 32*2=64 bits = 8 bytes (same as TQ2_0)
+    uint8_t qs[QK_TQ3_2/4]; // 2 bits per element, 32*2=64 bits = 8 bytes (same as TQ2_KV)
     ggml_half d;
 } block_tq3_2;
 static_assert(sizeof(block_tq3_2) == sizeof(ggml_half) + QK_TQ3_2/4, "wrong tq3_2 block size/padding");

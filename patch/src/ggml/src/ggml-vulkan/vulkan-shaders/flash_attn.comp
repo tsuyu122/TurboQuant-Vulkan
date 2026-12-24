@@ -17,7 +17,7 @@
 #include "flash_attn_base.glsl"
 
 // Semi-quantized compute is active when TQ types are defined AND not explicitly disabled
-#if (defined(DATA_A_TQ3_0) || defined(DATA_A_TQ3_2) || defined(DATA_A_TQ3_3) || defined(DATA_A_TQ2_0) || defined(MIXED_KV_TQ3K_TQ2V) || defined(MIXED_KV_TQ3K_TQ3_2V) || defined(MIXED_KV_TQ3K_TQ3_3V)) && !defined(SEMI_QUANT_DISABLE)
+#if (defined(DATA_A_TQ3_0) || defined(DATA_A_TQ3_2) || defined(DATA_A_TQ3_3) || defined(DATA_A_TQ2_KV) || defined(MIXED_KV_TQ3K_TQ2V) || defined(MIXED_KV_TQ3K_TQ3_2V) || defined(MIXED_KV_TQ3K_TQ3_3V)) && !defined(SEMI_QUANT_DISABLE)
 #define USE_SEMI_QUANT
 #endif
 

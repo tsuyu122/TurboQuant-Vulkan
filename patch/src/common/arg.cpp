@@ -402,7 +402,7 @@ const std::vector<ggml_type> kv_cache_types = {
     // that tolerates mismatched K/V block sizes — outside single-session
     // scope. Re-enable once the real architecture lands.
     // GGML_TYPE_TQ3_3,
-    GGML_TYPE_TQ2_0,
+    GGML_TYPE_TQ2_KV,
 };
 
 static ggml_type kv_cache_type_from_str(const std::string & s) {

@@ -18,9 +18,9 @@ KV configurations (`-ctk` / `-ctv`):
 | Label    | ctk     | ctv     | Notes                              |
 |----------|---------|---------|------------------------------------|
 | `f16`    | f16     | f16     | baseline (no KV quantisation)      |
-| `tq2_0`  | tq2_0   | tq2_0   | 2-bit both                          |
+| `tq2_0`  | tq2_kv  | tq2_kv  | 2-bit both                          |
 | `tq3_0`  | tq3_0   | tq3_0   | TurboQuant v1                       |
-| `tq3_1`  | tq3_0   | tq2_0   | published as TQ3_1 (mixed KV)       |
+| `tq3_1`  | tq3_0   | tq2_kv  | published as TQ3_1 (mixed KV)       |
 | `tq3_2`  | tq3_0   | tq3_2   | TurboQuant v2 (64-block V)          |
 
 ## Prompt design

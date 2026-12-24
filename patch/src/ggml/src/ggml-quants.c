@@ -2303,10 +2303,42 @@ void quantize_row_tq1_0_ref(const float * GGML_RESTRICT x, block_tq1_0 * GGML_RE
     }
 }
 
+void quantize_row_tq2_0_ref(const float * GGML_RESTRICT x, block_tq2_0 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+
+    for (int64_t i = 0; i < nb; i++) {
+        float amax = 0.0f; // absolute max
+
+        for (int j = 0; j < QK_K; j++) {
+            const float v = x[j];
+            amax = MAX(amax, fabsf(v));
+        }
+
+        const float d = amax;
+        const float id = d ? 1.0f/d : 0.0f;
+
+        y[i].d = GGML_FP32_TO_FP16(d);
+
+        for (size_t j = 0; j < sizeof(y->qs); j += 32) {
+            for (size_t m = 0; m < 32; ++m) {
+                uint8_t q = 0;
+                for (size_t n = 0; n < 4; ++n) {
+                    // -1, 0, 1 -> 0, 1, 2
+                    int xi = lroundf(x[m + n*32] * id) + 1;
+                    q += (xi & 3) << (2*n);
+                }
+                y[i].qs[j + m] = q;
+            }
+            x += 4*32;
+        }
+    }
+}
+
 // The decoder only multiplies the four fixed levels by `d`, so the choice of `d`
 // is the encoder's alone. amax is a poor one (about twice the error on Gaussian
 // data); the TQ3_2 search writes the same block layout.
-void quantize_row_tq2_0_ref(const float * GGML_RESTRICT x, block_tq2_0 * GGML_RESTRICT y, int64_t k) {
+void quantize_row_tq2_kv_ref(const float * GGML_RESTRICT x, block_tq2_kv * GGML_RESTRICT y, int64_t k) {
     quantize_row_tq3_2_ref(x, (block_tq3_2 *)y, k);
 }
 
@@ -2324,6 +2356,13 @@ size_t quantize_tq2_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
     return nrow * row_size;
 }
 
+size_t quantize_tq2_kv(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    (void)quant_weights; // not used
+    const size_t row_size = ggml_row_size(GGML_TYPE_TQ2_KV, n_per_row);
+    quantize_row_tq2_kv_ref(src, dst, (int64_t)nrow*n_per_row);
+    return nrow * row_size;
+}
+
 size_t quantize_tq3_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
     (void)quant_weights; // not used
     const size_t row_size = ggml_row_size(GGML_TYPE_TQ3_0, n_per_row);
@@ -2331,7 +2370,7 @@ size_t quantize_tq3_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
     return nrow * row_size;
 }
 
-// TQ3_2: same block format as TQ2_0, but scale `d` is chosen by an 8-candidate
+// TQ3_2: same block format as TQ2_KV, but scale `d` is chosen by an 8-candidate
 // MSE grid search instead of amax (~50% per-block MSE reduction on realistic
 // V distributions while keeping byte layout and decode path identical).
 void quantize_row_tq3_2_ref(const float * GGML_RESTRICT x, block_tq3_2 * GGML_RESTRICT y, int64_t k) {
@@ -2386,7 +2425,7 @@ void quantize_row_tq3_2_ref(const float * GGML_RESTRICT x, block_tq3_2 * GGML_RE
 }
 
 void dequantize_row_tq3_2(const block_tq3_2 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
-    dequantize_row_tq2_0((const block_tq2_0 *)x, y, k);
+    dequantize_row_tq2_kv((const block_tq2_kv *)x, y, k);
 }
 
 size_t quantize_tq3_2(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
@@ -2436,13 +2475,32 @@ void dequantize_row_tq1_0(const block_tq1_0 * GGML_RESTRICT x, float * GGML_REST
 }
 
 void dequantize_row_tq2_0(const block_tq2_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
-    assert(k % QK_TQ2_0 == 0);
-    const int64_t nb = k / QK_TQ2_0;
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+
+    for (int64_t i = 0; i < nb; ++i) {
+
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+
+        for (size_t j = 0; j < sizeof(x->qs); j += 32) {
+            for (size_t l = 0; l < 4; ++l) {
+                for (size_t m = 0; m < 32; ++m) {
+                    int8_t q = (x[i].qs[j + m] >> (l*2)) & 3;
+                    *y++ = (float) (q - 1) * d;
+                }
+            }
+        }
+    }
+}
+
+void dequantize_row_tq2_kv(const block_tq2_kv * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ2_KV == 0);
+    const int64_t nb = k / QK_TQ2_KV;
 
     for (int64_t i = 0; i < nb; ++i) {
         const float d = GGML_FP16_TO_FP32(x[i].d);
 
-        for (int b = 0; b < QK_TQ2_0/4; b++) {
+        for (int b = 0; b < QK_TQ2_KV/4; b++) {
             for (int n = 0; n < 4; n++) {
                 int q = (x[i].qs[b] >> (n*2)) & 3;
                 // 4-level codebook: idx*2-3 gives {-3,-1,+1,+3}; divide by 3

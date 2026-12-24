@@ -1,0 +1,29 @@
+name: patch
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-compare:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install the Vulkan build tools and a software device
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build glslc spirv-headers libvulkan-dev mesa-vulkan-drivers
+      - name: Apply the patch to llama.cpp b8778
+        run: |
+          git clone --depth 1 --branch b8778 https://github.com/ggml-org/llama.cpp
+          git -C llama.cpp apply "$GITHUB_WORKSPACE/patch/turboquant.patch"
+      - name: Build
+        run: |
+          cmake -S llama.cpp -B build -G Ninja -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF
+          cmake --build build --target test-backend-ops llama-server
+      # Compares the Vulkan shaders with the CPU reference, for the TQ types only.
+      - name: Compare shaders with the CPU
+        env:
+          GGML_VK_VISIBLE_DEVICES: "0"
+        run: build/bin/test-backend-ops -b Vulkan0 -p "tq3|tq2_kv"

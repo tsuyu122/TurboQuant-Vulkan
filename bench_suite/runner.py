@@ -61,9 +61,9 @@ DEFAULT_MODEL = ROOT / "models" / "google_gemma-4-26B-A4B-it-Q4_K_M.gguf"
 KV_CONFIGS: dict[str, tuple[str, str]] = {
     "f16":   ("f16", "f16"),
     "tq3_0": ("tq3_0", "tq3_0"),
-    "tq3_1": ("tq3_0", "tq2_0"),
+    "tq3_1": ("tq3_0", "tq2_kv"),
     "tq3_2": ("tq3_0", "tq3_2"),
-    "tq2_0": ("tq2_0", "tq2_0"),
+    "tq2_0": ("tq2_kv", "tq2_kv"),
 }
 
 # Descending ladder — try the largest context the GPU will accept, then

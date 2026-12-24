@@ -341,11 +341,11 @@ void semi_quant_pv_accum(uint ib, uint iqs, uint a_offset, FLOAT_TYPE p_val, ino
 #endif // SEMI_QUANT_DISABLE
 #endif
 
-#if defined(DATA_A_TQ2_0)
+#if defined(DATA_A_TQ2_KV)
 #define BLOCK_BYTE_SIZE 10
 
 #ifdef SEMI_QUANT_DISABLE
-// A/B mode: classic dequantize4 path for TQ2_0 (same data format, standard compute)
+// A/B mode: classic dequantize4 path for TQ2_KV (same data format, standard compute)
 FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
     FLOAT_TYPE scale;
     uint b;
@@ -367,7 +367,7 @@ FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
         FLOAT_TYPE(int((b >> 6u) & 3u) * 2 - 3));
 }
 #else
-// Semi-quantized QK dot for TQ2_0: computes dot(Q, K) directly from packed 2-bit indices.
+// Semi-quantized QK dot for TQ2_KV: computes dot(Q, K) directly from packed 2-bit indices.
 // Uses algebraic centroids {-1, -1/3, +1/3, +1} via (idx*2-3) * scale * 0.333.
 ACC_TYPE semi_quant_qk_dot(uint ib, uint iqs, uint a_offset, FLOAT_TYPEV4 q) {
     FLOAT_TYPE scale = FLOAT_TYPE(k_packed.k_data_packed16[a_offset + ib].d);
@@ -384,7 +384,7 @@ ACC_TYPE semi_quant_qk_dot(uint ib, uint iqs, uint a_offset, FLOAT_TYPEV4 q) {
     return sv * acc;
 }
 
-// Semi-quantized PV accumulation from packed TQ2_0 data. Each index is extracted,
+// Semi-quantized PV accumulation from packed TQ2_KV data. Each index is extracted,
 // converted to centroid, scaled by P, and accumulated per-element — no FLOAT_TYPEV4 V vector.
 void semi_quant_pv_accum(uint ib, uint iqs, uint a_offset, FLOAT_TYPE p_val, inout FLOAT_TYPEV4 out_acc) {
     FLOAT_TYPE scale = FLOAT_TYPE(v_packed.v_data_packed16[a_offset + ib].d);
@@ -402,13 +402,13 @@ void semi_quant_pv_accum(uint ib, uint iqs, uint a_offset, FLOAT_TYPE p_val, ino
 #endif // SEMI_QUANT_DISABLE
 #endif
 
-// Mixed KV: K=TQ3_0 (3-bit, 8 centroids) + V=TQ2_0 (2-bit, 4-level algebraic)
+// Mixed KV: K=TQ3_0 (3-bit, 8 centroids) + V=TQ2_KV (2-bit, 4-level algebraic)
 #if defined(MIXED_KV_TQ3K_TQ2V)
 #define K_BLOCK_BYTE_SIZE 14
 #define V_BLOCK_BYTE_SIZE 10
 
 layout (binding = 1) readonly buffer K_PACKED16 {block_tq3_0_packed16 k_data_packed16[];} k_packed;
-layout (binding = 2) readonly buffer V_PACKED16 {block_tq2_0_packed16 v_data_packed16[];} v_packed;
+layout (binding = 2) readonly buffer V_PACKED16 {block_tq2_kv_packed16 v_data_packed16[];} v_packed;
 
 const FLOAT_TYPE tq3_centroids_fa[8] = FLOAT_TYPE[8](
     FLOAT_TYPE(-2.1519454), FLOAT_TYPE(-1.3439092), FLOAT_TYPE(-0.7560052), FLOAT_TYPE(-0.2450942),
@@ -416,7 +416,7 @@ const FLOAT_TYPE tq3_centroids_fa[8] = FLOAT_TYPE[8](
 );
 
 #ifdef SEMI_QUANT_DISABLE
-// A/B mode: classic dequantize4 path for mixed KV (K=TQ3_0, V=TQ2_0)
+// A/B mode: classic dequantize4 path for mixed KV (K=TQ3_0, V=TQ2_KV)
 FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
     if (binding_idx == BINDING_IDX_K) {
         // TQ3_0 K dequantization
@@ -440,7 +440,7 @@ FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
             tq3_centroids_fa[(bits24 >> (shift + 6u)) & 7u],
             tq3_centroids_fa[(bits24 >> (shift + 9u)) & 7u]);
     } else {
-        // TQ2_0 V dequantization
+        // TQ2_KV V dequantization
         FLOAT_TYPE scale = FLOAT_TYPE(v_packed.v_data_packed16[a_offset + ib].d);
         uint w = uint(v_packed.v_data_packed16[a_offset + ib].qs[iqs >> 3u]);
         uint b;
@@ -479,7 +479,7 @@ ACC_TYPE semi_quant_qk_dot(uint ib, uint iqs, uint a_offset, FLOAT_TYPEV4 q) {
     return k_sc * acc;
 }
 
-// Semi-quantized PV accumulation for mixed KV: TQ2_0 V path.
+// Semi-quantized PV accumulation for mixed KV: TQ2_KV V path.
 // Fused index-extract → centroid → P*scale multiply → accumulate. No FLOAT_TYPEV4 V vector.
 void semi_quant_pv_accum(uint ib, uint iqs, uint a_offset, FLOAT_TYPE p_val, inout FLOAT_TYPEV4 out_acc) {
     FLOAT_TYPE scale = FLOAT_TYPE(v_packed.v_data_packed16[a_offset + ib].d);
@@ -496,7 +496,7 @@ void semi_quant_pv_accum(uint ib, uint iqs, uint a_offset, FLOAT_TYPE p_val, ino
 #endif // SEMI_QUANT_DISABLE
 #endif
 
-// Mixed KV: K=TQ3_0 (3-bit, 8 centroids) + V=TQ3_2 (2-bit, TQ2_0-format storage)
+// Mixed KV: K=TQ3_0 (3-bit, 8 centroids) + V=TQ3_2 (2-bit, TQ2_KV-format storage)
 // TQ3_2 v2 — DATA-DRIVEN per-quad error compensation (Option B from spec):
 //   * No tuned constants. The correction strength is derived from the actual per-quad bit
 //     population, which is a direct estimator of per-quad quantization-error magnitude.
@@ -507,21 +507,23 @@ void semi_quant_pv_accum(uint ib, uint iqs, uint a_offset, FLOAT_TYPE p_val, ino
 //     Compensation: boost the per-quad QK contribution by (1 + 0.02 * n_extreme), which
 //     scales monotonically with the actual error in this quad. n_extreme is computed from
 //     the bits, not pre-tuned.
-//   * V-side: TQ2_0 4-level uniform centroids. Per-quad, count outer levels (|r|=3). Outer
+//   * V-side: TQ2_KV 4-level uniform centroids. Per-quad, count outer levels (|r|=3). Outer
 //     bins span (-∞,-2/3·amax] and [+2/3·amax,+∞), again absorbing the full tail with the
 //     largest conditional error. Apply local 3-tap smoothing whose strength is the outer
 //     fraction: alpha = 0.03125 * n_outer ∈ [0, 0.125]. Quads with no clipped values get
 //     identity passthrough (alpha=0); quads with full saturation get full smoothing.
-// Storage, VRAM, and bandwidth IDENTICAL to TQ3_1 (K=TQ3_0 + V=TQ2_0). Compute: ~6 ALU/quad.
+// Storage, VRAM, and bandwidth IDENTICAL to TQ3_1 (K=TQ3_0 + V=TQ2_KV). Compute: ~6 ALU/quad.
 #if defined(MIXED_KV_TQ3K_TQ3_2V)
 #define K_BLOCK_BYTE_SIZE 14
 #define V_BLOCK_BYTE_SIZE 10
 // Maximum-correction scalars. NOT tuned per model — these are the upper bounds derived from
 // the relative tail-vs-bulk MSE ratios of the respective quantizers (TQ3_0 8-level Gaussian
-// LM tail/bulk error ratio ≈ 1.6 → max boost ≈ 8%; TQ2_0 4-level outer-bin variance ≈ 4×
+// LM tail/bulk error ratio ≈ 1.6 → max boost ≈ 8%; TQ2_KV 4-level outer-bin variance ≈ 4×
 // inner → max alpha ≈ 0.125 to halve outer-bin variance).
-#define TQ3_2_QK_PER_EXTREME 0.02
-#define TQ3_2_V_PER_OUTER    0.03125
+// Zero: decode exactly what was stored, which is what test-backend-ops compares with the CPU.
+// The non-zero values once used here were never shown to improve quality.
+#define TQ3_2_QK_PER_EXTREME 0.0
+#define TQ3_2_V_PER_OUTER 0.0
 
 layout (binding = 1) readonly buffer K_PACKED16 {block_tq3_0_packed16 k_data_packed16[];} k_packed;
 layout (binding = 2) readonly buffer V_PACKED16 {block_tq3_2_packed16 v_data_packed16[];} v_packed;
@@ -556,7 +558,7 @@ FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
             tq3_centroids_fa[(bits24 >> (shift + 6u)) & 7u],
             tq3_centroids_fa[(bits24 >> (shift + 9u)) & 7u]);
     } else {
-        // TQ3_2 V dequantization (TQ2_0 format)
+        // TQ3_2 V dequantization (TQ2_KV format)
         FLOAT_TYPE scale = FLOAT_TYPE(v_packed.v_data_packed16[a_offset + ib].d);
         uint w = uint(v_packed.v_data_packed16[a_offset + ib].qs[iqs >> 3u]);
         uint b;
@@ -637,7 +639,7 @@ void semi_quant_pv_accum(uint ib, uint iqs, uint a_offset, FLOAT_TYPE p_val, ino
 #endif // SEMI_QUANT_DISABLE
 #endif
 
-// TQ3_2 standalone: both K and V use TQ2_0-format blocks (for -ctk tq3_2 -ctv tq3_2)
+// TQ3_2 standalone: both K and V use TQ2_KV-format blocks (for -ctk tq3_2 -ctv tq3_2)
 // v2 — DATA-DRIVEN per-quad corrections (parity with the mixed-KV path):
 //   * K-side is 2-bit algebraic here (no 8-level codebook), so the
 //     extreme-bin proxy is |r|==3 (matches V-side). Correction:
@@ -645,11 +647,13 @@ void semi_quant_pv_accum(uint ib, uint iqs, uint a_offset, FLOAT_TYPE p_val, ino
 //   * V-side: alpha = TQ3_2_V_PER_OUTER * n_V_outer (same as mixed path).
 #if defined(DATA_A_TQ3_2)
 #define BLOCK_BYTE_SIZE 10
-#define TQ3_2_QK_PER_OUTER 0.03125
-#define TQ3_2_V_PER_OUTER  0.03125
+// Zero: decode exactly what was stored, which is what test-backend-ops compares with the CPU.
+// The non-zero values once used here were never shown to improve quality.
+#define TQ3_2_QK_PER_OUTER 0.0
+#define TQ3_2_V_PER_OUTER 0.0
 
 #ifdef SEMI_QUANT_DISABLE
-// A/B mode: classic dequantize4 path for TQ3_2 (identical to TQ2_0)
+// A/B mode: classic dequantize4 path for TQ3_2 (identical to TQ2_KV)
 FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
     FLOAT_TYPE scale;
     uint b;
@@ -671,7 +675,7 @@ FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
         FLOAT_TYPE(int((b >> 6u) & 3u) * 2 - 3));
 }
 #else
-// Semi-quantized QK dot for TQ3_2 standalone (K uses TQ2_0-format, 4 algebraic centroids).
+// Semi-quantized QK dot for TQ3_2 standalone (K uses TQ2_KV-format, 4 algebraic centroids).
 // v2: data-driven correction from outer-level count on K side.
 ACC_TYPE semi_quant_qk_dot(uint ib, uint iqs, uint a_offset, FLOAT_TYPEV4 q) {
     FLOAT_TYPE scale = FLOAT_TYPE(k_packed.k_data_packed16[a_offset + ib].d);
@@ -764,7 +768,7 @@ void semi_quant_pv_accum(uint ib, uint iqs, uint a_offset, FLOAT_TYPE p_val, ino
 #define V_BLOCK_BYTE_SIZE 10
 
 layout (binding = 1) readonly buffer K_PACKED16_T33 {block_tq3_0_packed16 k_data_packed16[];} k_packed;
-layout (binding = 2) readonly buffer V_PACKED16_T33 {block_tq2_0_packed16 v_data_packed16[];} v_packed;
+layout (binding = 2) readonly buffer V_PACKED16_T33 {block_tq2_kv_packed16 v_data_packed16[];} v_packed;
 
 const FLOAT_TYPE tq3_centroids_fa_33[8] = FLOAT_TYPE[8](
     FLOAT_TYPE(-2.1519454), FLOAT_TYPE(-1.3439092), FLOAT_TYPE(-0.7560052), FLOAT_TYPE(-0.2450942),

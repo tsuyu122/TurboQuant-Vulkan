@@ -83,11 +83,11 @@ float16_t dequantFuncTQ3_2(const in decodeBufTQ3_2 bl, const in uint blockCoords
     return float16_t(int(raw) - 1) * d;           // {-1, 0, +1} * d
 }
 
-layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTQ2_0 {
-   block_tq2_0_packed16 block;
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTQ2_KV {
+   block_tq2_kv_packed16 block;
 };
 
-float16_t dequantFuncTQ2_0(const in decodeBufTQ2_0 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+float16_t dequantFuncTQ2_KV(const in decodeBufTQ2_KV bl, const in uint blockCoords[2], const in uint coordInBlock[2])
 {
     const float16_t d = bl.block.d;
     const uint idx = coordInBlock[1];

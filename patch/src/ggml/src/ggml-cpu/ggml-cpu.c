@@ -396,6 +396,12 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_Q8_K,
         .nrows                    = 1,
     },
+    [GGML_TYPE_TQ2_KV] = {
+        .from_float               = quantize_row_tq2_kv,
+        .vec_dot                  = ggml_vec_dot_tq3_2_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_TQ3_0] = {
         .from_float               = quantize_row_tq3_0,
         .vec_dot                  = ggml_vec_dot_tq3_0_q8_0,
@@ -404,15 +410,15 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     },
     [GGML_TYPE_TQ3_2] = {
         .from_float               = quantize_row_tq3_2,
-        .vec_dot                  = ggml_vec_dot_tq3_2_q8_K,
-        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .vec_dot                  = ggml_vec_dot_tq3_2_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
         .nrows                    = 1,
     },
     [GGML_TYPE_TQ3_3] = {
         // Aliased to TQ3_2 on CPU; Vulkan decode kernel differs.
         .from_float               = quantize_row_tq3_2,
-        .vec_dot                  = ggml_vec_dot_tq3_2_q8_K,
-        .vec_dot_type             = GGML_TYPE_Q8_K,
+        .vec_dot                  = ggml_vec_dot_tq3_2_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
         .nrows                    = 1,
     },
     [GGML_TYPE_I32] = {
