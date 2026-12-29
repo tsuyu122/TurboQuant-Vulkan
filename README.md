@@ -141,8 +141,7 @@ This repository was cleaned up to remove the vendored upstream `llama.cpp` sourc
 ```text
 TurboQuant-Vulkan/
 ├── patch/
-│   ├── src/                   # Only the 22 latest modified llama.cpp C/C++/GLSL files (incl. TQ3_2/TQ3_3)
-│   └── turboquant.patch       # The same changes as one patch against llama.cpp b8778
+│   └── turboquant.patch       # All llama.cpp changes, against tag b8778
 ├── scripts/
 │   └── gen_codebook.py        # Lloyd-Max Gaussian codebook generator
 ├── turboquant/                # Experimental TQ3_3 reference math, tests & results JSON
@@ -164,5 +163,5 @@ python gen_charts.py
 
 - **Paper:** Zandieh et al., *TurboQuant: Online Vector Quantization with Near-optimal Distortion Rate* ([arXiv:2504.19874](https://arxiv.org/abs/2504.19874), ICLR 2026).
 - **This repository's patches, shaders, scripts, and benchmarks:** AGPL-3.0 ([LICENSE](LICENSE)).
-- **Modified upstream files under `patch/src/`:** based on [`llama.cpp`](https://github.com/ggml-org/llama.cpp) (MIT License).
+- **Upstream code modified by `patch/turboquant.patch`:** based on [`llama.cpp`](https://github.com/ggml-org/llama.cpp) (MIT License).
 - **Reference implementation (removed from this repo):** [`0xSero/turboquant`](https://github.com/0xSero/turboquant) (GPL-3.0).
