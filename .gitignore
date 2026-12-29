@@ -6,3 +6,5 @@ build/
 dist/
 *.log
 *.err
+# llama.cpp checkout used to apply the patch (see README)
+/llama.cpp/
