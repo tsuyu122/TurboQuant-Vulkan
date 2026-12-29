@@ -57,7 +57,7 @@ def test_reconstruction_mse_bounded_for_gauss() -> None:
     # on the outlier, leaving 3 levels for the inlier density.
     # Anything <0.30 means the quantiser is behaving as expected; higher
     # would indicate a bug. Lloyd-Max non-uniform levels can push this
-    # to ~0.20 as a follow-up, see ROADMAP §Iteration 2.
+    # to ~0.20 as a follow-up, see docs/tq3_3-notes.md.
     assert mean_mse < 0.30, f"mean cold MSE ratio on Gaussian = {mean_mse:.4f}"
 
 
