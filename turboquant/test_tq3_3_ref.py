@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
 import numpy as np
+
+# Lets `python turboquant/test_tq3_3_ref.py` import the package from the repo root.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from turboquant.tq3_3_ref import (
     BLOCK_BYTES_TQ3_3_COLD,
@@ -61,20 +67,6 @@ def test_reconstruction_mse_bounded_for_gauss() -> None:
     assert mean_mse < 0.30, f"mean cold MSE ratio on Gaussian = {mean_mse:.4f}"
 
 
-def run() -> int:
-    test_layout()
-    test_pack_unpack_bijection()
-    test_quantize_zero_block()
-    test_quantize_centroid_values_are_exact()
-    test_reconstruction_mse_bounded_for_gauss()
-    print("tq3_3_ref tests: PASS")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(run())
-
-
 def test_gate_rejects_a_block_no_better_than_zero() -> None:
     from turboquant import tq3_3_ref
 
@@ -83,3 +75,18 @@ def test_gate_rejects_a_block_no_better_than_zero() -> None:
     spike[0] = 100.0 * spike[1]
     spike[1:] *= -1.0
     assert tq3_3_ref.is_cold_fit(spike) == (tq3_3_ref.block_reconstruction_mse(spike) <= 0.5)
+
+
+def run() -> int:
+    test_layout()
+    test_pack_unpack_bijection()
+    test_quantize_zero_block()
+    test_quantize_centroid_values_are_exact()
+    test_reconstruction_mse_bounded_for_gauss()
+    test_gate_rejects_a_block_no_better_than_zero()
+    print("tq3_3_ref tests: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(run())
